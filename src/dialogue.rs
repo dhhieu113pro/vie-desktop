@@ -28,26 +28,66 @@ pub struct Script {
     pub turns: Vec<Turn>,
 }
 
+fn speaker_marker(raw: &str, in_turn: bool) -> Option<(&str, &str)> {
+    let line = raw.trim();
+    if let Some(bracket) = line.strip_prefix('[') {
+        let (name, tail) = bracket.split_once(']')?;
+        return tail
+            .trim_start()
+            .strip_prefix(':')
+            .map(|text| (name.trim(), text.trim()));
+    }
+    // An indented plain line belongs to the preceding turn. Bracket markers
+    // still work with indentation, as they did before bare names were supported.
+    if in_turn && raw.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (name, text) = line.split_once(':')?;
+    let name = name.trim();
+    let text = text.trim();
+    let letters = name.chars().count();
+    if !(1..=40).contains(&letters)
+        || !name.starts_with(char::is_alphabetic)
+        || !name.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    ' ' | '.' | '-' | '_' | '\'' | '’' | '\u{300}'..='\u{36f}'
+                )
+        })
+        || text.starts_with(['/', '\\'])
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ftp" | "file" | "mailto" | "data" | "tel" | "urn"
+        )
+    {
+        return None;
+    }
+    Some((name, text))
+}
+
+pub fn next_speaker_line(script: &Script, prefix: &str) -> Option<String> {
+    if script.speakers.len() >= MAX_SPEAKERS || script.turns.len() >= MAX_TURNS {
+        return None;
+    }
+    (1..=MAX_SPEAKERS)
+        .map(|i| format!("{prefix} {i}"))
+        .find(|name| !script.speakers.iter().any(|s| s.eq_ignore_ascii_case(name)))
+        .map(|name| format!("[{name}]: "))
+}
+
 pub fn parse(source: &str) -> Result<Script> {
     let mut script = Script::default();
     let mut turn: Option<Turn> = None;
-    for (index, line) in source.lines().enumerate() {
-        let line = line.trim();
+    for (index, raw) in source.lines().enumerate() {
+        let line = raw.trim();
         if line.is_empty() {
             if let Some(turn) = turn.as_mut() {
                 turn.text.push('\n');
             }
             continue;
         }
-        if let Some((name, text)) = line
-            .strip_prefix('[')
-            .and_then(|s| s.split_once(']'))
-            .and_then(|(name, tail)| {
-                tail.trim_start()
-                    .strip_prefix(':')
-                    .map(|text| (name.trim(), text.trim()))
-            })
-        {
+        if let Some((name, text)) = speaker_marker(raw, turn.is_some()) {
             if let Some(previous) = turn.take() {
                 push_turn(&mut script, previous)?;
             }
@@ -73,7 +113,7 @@ pub fn parse(source: &str) -> Result<Script> {
             turn.text.push_str(line);
         } else {
             bail!(
-                "Start each dialogue with [Speaker]: followed by their lines (line {}).",
+                "Start with Name: or [Name]: followed by their lines (line {}).",
                 index + 1
             );
         }
@@ -240,6 +280,37 @@ mod tests {
         assert!(parse("Lost preamble\n[A]: Hello").is_err());
         assert!(parse("[A]:\n[B]: Hey").is_err());
         assert!(parse("  ").unwrap().turns.is_empty());
+    }
+
+    #[test]
+    fn reads_legacy_bare_names_without_treating_urls_or_indented_labels_as_speakers() {
+        let script = parse("Linh: Chào.\nhttps://example.invalid/a\n  Note: private\n10:30 tomorrow\n [Nam]: Xin chào.\nLinh: Tạm biệt.").unwrap();
+        assert_eq!(script.speakers, ["Linh", "Nam"]);
+        assert_eq!(
+            script.turns.iter().map(|s| s.speaker).collect::<Vec<_>>(),
+            [0, 1, 0]
+        );
+        assert_eq!(
+            script.turns[0].text,
+            "Chào.\nhttps://example.invalid/a\nNote: private\n10:30 tomorrow"
+        );
+        let decomposed = parse("Nguye\u{302}\u{303}n: A sentence.\nD\u{301}ang: Salut.").unwrap();
+        assert_eq!(decomposed.speakers.len(), 2);
+        assert!(parse("https://example.invalid").is_err());
+        assert!(parse("Linh:\nNam: Hello").is_err());
+    }
+
+    #[test]
+    fn adds_next_unused_number_and_respects_limits() {
+        let script = parse("speaker 1: Hello.\n[Speaker 3]: Hi.").unwrap();
+        assert_eq!(
+            next_speaker_line(&script, "Speaker").as_deref(),
+            Some("[Speaker 2]: ")
+        );
+        let full = (1..=MAX_SPEAKERS)
+            .map(|n| format!("Speaker {n}: Hello.\n"))
+            .collect::<String>();
+        assert!(next_speaker_line(&parse(&full).unwrap(), "Speaker").is_none());
     }
 
     #[test]

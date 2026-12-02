@@ -8,7 +8,7 @@ System, Light and Dark appearance are selectable. The GPUI window was checked in
 
 | Workflow | Evidence |
 | --- | --- |
-| Studio, Batch, Dialogue and History | GPUI produced and retained audio takes, including ordered dialogue, Batch stop/resume and same-base WAV/SRT, and history search, restore and scoped deletion. |
+| Studio, Batch, Dialogue and History | GPUI produced and retained audio takes, including ordered dialogue, bare and bracketed legacy speaker markers, Batch stop/resume and same-base WAV/SRT, and history search, restore and scoped deletion. |
 | Documents and Lecture | The GPUI reader opened a multipage PDF and rendered a selected page. Lecture restored a local draft and generated a single ordered narration WAV. |
 | Compose and MP4 | GPUI saved reordered scenes and opened an original Compose script. Portable JSON retains scene text and aspect ratio without including image paths or provider settings. FFmpeg tests checked codecs, scene order, visible lecture bullets, captions, and audio alignment. Video dubbing preserved the source file. |
 | Audio export | The FFmpeg integration test encoded saved WAVs to MP3 without modifying them, paired correctly numbered MP3 and SRT files in a ZIP, and left no output on failure. |

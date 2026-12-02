@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::input::Position;
 
 impl Studio {
     fn voice_for_speaker(&self, index: usize, name: &str) -> &'static backend::Voice {
@@ -13,6 +14,10 @@ impl Studio {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let parsed = dialogue::parse(&self.dialogue_text.read(cx).value());
+        let can_add = !self.busy
+            && parsed.as_ref().is_ok_and(|script| {
+                dialogue::next_speaker_line(script, self.tr("Người nói", "Speaker")).is_some()
+            });
         let mut content = v_flex()
             .gap_4()
             .child(
@@ -22,10 +27,14 @@ impl Studio {
                     .child(self.tr("Hội thoại", "Dialogue")),
             )
             .child(div().text_sm().text_color(muted).child(self.tr(
-                "Đặt [Tên]: ở đầu lượt thoại. Chọn giọng riêng cho từng người.",
-                "Start each turn with [Speaker]: and give each speaker a voice.",
+                "Bắt đầu lượt thoại bằng Tên: hoặc [Tên]:. Thụt đầu dòng nếu dòng tiếp theo có dấu hai chấm.",
+                "Start turns with Name: or [Name]:. Indent continuation lines that contain a colon.",
             )))
-            .child(Textarea::new(&self.dialogue_text).h(px(210.)));
+            .child(Textarea::new(&self.dialogue_text).h(px(210.)))
+            .child(Button::new("dialogue-add-speaker").outline()
+                .label(self.tr("Thêm người nói", "Add speaker"))
+                .disabled(!can_add)
+                .on_click(cx.listener(|s, _, window, cx| s.add_dialogue_speaker(window, cx))));
         let script = match parsed {
             Ok(script) => script,
             Err(error) => {
@@ -159,6 +168,32 @@ impl Studio {
             )));
         }
         content
+    }
+
+    fn add_dialogue_speaker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let value = self.dialogue_text.read(cx).value();
+        let Ok(script) = dialogue::parse(&value) else {
+            return;
+        };
+        let Some(marker) = dialogue::next_speaker_line(&script, self.tr("Người nói", "Speaker"))
+        else {
+            return;
+        };
+        let mut source = value.to_string();
+        if !source.is_empty() && !source.ends_with('\n') {
+            source.push('\n');
+        }
+        source.push_str(&marker);
+        let line = source.bytes().filter(|c| *c == b'\n').count() as u32;
+        let character = marker.encode_utf16().count() as u32;
+        self.dialogue_text.update(cx, |input, cx| {
+            input.replace_all(source, window, cx);
+            input.set_cursor_position(Position::new(line, character), window, cx);
+        });
+        cx.notify();
     }
 
     fn run_dialogue(&mut self, cx: &mut Context<Self>) {
