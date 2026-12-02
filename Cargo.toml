@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+csv = "1.4"
+regex = "1.12"
 dirs = "6"
 futures-channel = "0.3"
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "57db94a3eaa74709237dfb37c61e764759b1906e" }

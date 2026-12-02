@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::{Artifact, Backend, Request},
-    dialogue, subtitles,
+    dialogue, dictionary, subtitles,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -182,16 +182,19 @@ impl StudioWorker {
                         }
                         let store = TakeStore::open()?;
                         let backend = backend.as_mut().expect("backend initialized");
-                        let audio = match job.operation {
-                            Operation::Single => backend.synthesize(job.request.clone())?,
-                            Operation::Dialogue(dialogue) => {
-                                dialogue::render(dialogue, |turn| backend.synthesize(turn))?
+                        let dict = dictionary::Dictionary::load(store.root())?;
+                        let mut say = |mut request: Request| -> Result<Artifact> {
+                            if let std::borrow::Cow::Owned(text) = dict.apply(&request.text) {
+                                request.text = text;
                             }
+                            backend.synthesize(request)
+                        };
+                        let audio = match job.operation {
+                            Operation::Single => say(job.request.clone())?,
+                            Operation::Dialogue(dialogue) => dialogue::render(dialogue, &mut say)?,
                             Operation::Subtitles(subtitles) => {
                                 let (audio, srt) =
-                                    subtitles::render(subtitles, &job.request, |turn| {
-                                        backend.synthesize(turn)
-                                    })?;
+                                    subtitles::render(subtitles, &job.request, &mut say)?;
                                 return store.save_with_subtitles(&job.request, audio, Some(&srt));
                             }
                         };

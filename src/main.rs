@@ -2,6 +2,8 @@ mod backend;
 mod batch;
 mod dialogue;
 mod dialogue_view;
+mod dictionary;
+mod dictionary_view;
 mod preferences;
 mod studio;
 mod subtitles;
@@ -40,6 +42,7 @@ enum Page {
     Batch,
     Dialogue,
     Subtitles,
+    Dictionary,
     History,
     Setup,
 }
@@ -68,6 +71,8 @@ struct Studio {
     batch_text: Entity<TextareaState>,
     dialogue_text: Entity<TextareaState>,
     subtitle_text: Entity<TextareaState>,
+    dictionary_text: Entity<TextareaState>,
+    dictionary_saving: bool,
     subtitle_progress: Option<(Arc<dialogue::Progress>, usize)>,
     dialogue_voices: std::collections::HashMap<String, &'static str>,
     dialogue_picker: Option<String>,
@@ -123,6 +128,17 @@ impl Studio {
             Ok(store) => (Some(store), None),
             Err(err) => (None, Some(err.to_string())),
         };
+        let dictionary_raw = store
+            .as_ref()
+            .map(|store| dictionary::read_saved(store.root()))
+            .transpose()
+            .unwrap_or_else(|error| {
+                message = Some(format!("{error:#}"));
+                None
+            })
+            .unwrap_or_else(|| dictionary::HEADER.into());
+        let dictionary_text = cx.new(|cx| TextareaState::new(window, cx).rows(10));
+        dictionary_text.update(cx, |input, cx| input.set_value(dictionary_raw, window, cx));
         let takes = store
             .as_ref()
             .map(TakeStore::load)
@@ -146,6 +162,8 @@ impl Studio {
             batch_text,
             dialogue_text,
             subtitle_text,
+            dictionary_text,
+            dictionary_saving: false,
             subtitle_progress: None,
             dialogue_voices: std::collections::HashMap::new(),
             dialogue_picker: None,
@@ -855,6 +873,7 @@ impl Render for Studio {
             (Page::Batch, self.tr("Hàng loạt", "Batch")),
             (Page::Dialogue, self.tr("Hội thoại", "Dialogue")),
             (Page::Subtitles, self.tr("Phụ đề", "Subtitles")),
+            (Page::Dictionary, self.tr("Từ điển", "Dictionary")),
             (Page::History, self.tr("Lịch sử", "History")),
             (Page::Setup, self.tr("Thiết lập", "Setup")),
         ]
@@ -910,6 +929,7 @@ impl Render for Studio {
             Page::Batch => self.batch_page(cx).into_any_element(),
             Page::Dialogue => self.dialogue_page(cx).into_any_element(),
             Page::Subtitles => self.subtitle_page(cx).into_any_element(),
+            Page::Dictionary => self.dictionary_page(cx).into_any_element(),
             Page::History => self.history(cx).into_any_element(),
             Page::Setup => self.setup(cx).into_any_element(),
         };
