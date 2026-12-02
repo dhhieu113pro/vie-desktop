@@ -1,0 +1,348 @@
+use super::*;
+use gpui_kit::component::input::Input;
+use std::path::Path;
+
+pub(super) struct Editor {
+    project: compose::Project,
+    index: usize,
+    title: Entity<InputState>,
+    narration: Entity<TextareaState>,
+    active: Option<(Arc<compose::Progress>, usize)>,
+    choosing: bool,
+    saving: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Editor {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Studio>, root: Option<&Path>) -> Self {
+        let project = root
+            .and_then(|root| compose::read_draft(root).ok())
+            .unwrap_or_default();
+        let title =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Tiêu đề cảnh / Scene title"));
+        let narration = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(5)
+                .placeholder("Lời dẫn tùy chọn / Optional narration")
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(&title, window, |_, _, _: &InputEvent, _, cx| cx.notify()),
+            cx.subscribe_in(&narration, window, |_, _, _: &InputEvent, _, cx| {
+                cx.notify()
+            }),
+        ];
+        let editor = Self {
+            project,
+            index: 0,
+            title,
+            narration,
+            active: None,
+            choosing: false,
+            saving: false,
+            _subscriptions: subscriptions,
+        };
+        editor.load(window, cx);
+        editor
+    }
+
+    fn current(&self) -> &compose::Scene {
+        &self.project.scenes[self.index]
+    }
+
+    fn snapshot(&self, cx: &App) -> compose::Project {
+        let mut project = self.project.clone();
+        let scene = &mut project.scenes[self.index];
+        scene.title = self.title.read(cx).value().to_string();
+        scene.narration = self.narration.read(cx).value().to_string();
+        project
+    }
+
+    fn load(&self, window: &mut Window, cx: &mut App) {
+        self.title.update(cx, |s, cx| {
+            s.set_value(self.current().title.clone(), window, cx)
+        });
+        self.narration.update(cx, |s, cx| {
+            s.set_value(self.current().narration.clone(), window, cx)
+        });
+    }
+
+    fn step(&mut self, by: isize, reorder: bool, window: &mut Window, cx: &mut App) {
+        let next = self
+            .index
+            .saturating_add_signed(by)
+            .min(self.project.scenes.len() - 1);
+        if next != self.index {
+            self.project = self.snapshot(cx);
+            if reorder {
+                self.project.scenes.swap(next, self.index);
+            }
+            self.index = next;
+            self.load(window, cx);
+        }
+    }
+}
+
+impl Studio {
+    pub(super) fn compose_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let e = &self.compose;
+        let count = e.project.scenes.len();
+        let muted = cx.theme().muted_foreground;
+        let preview = e
+            .current()
+            .image
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.tr("Nền đen", "Dark title card").into());
+        let has_content = !e.title.read(cx).value().trim().is_empty()
+            || !e.narration.read(cx).value().trim().is_empty()
+            || e.project.scenes.iter().enumerate().any(|(index, scene)| {
+                scene.image.is_some()
+                    || (index != e.index
+                        && (!scene.title.trim().is_empty() || !scene.narration.trim().is_empty()))
+            });
+        let ready = !self.busy && !e.choosing && self.worker.is_some() && has_content;
+        let mut view = v_flex().gap_4()
+            .child(div().text_2xl().font_semibold().child(self.tr("Dựng video", "Compose")))
+            .child(div().text_sm().text_color(muted).child(self.tr(
+                "Ghép cảnh, ảnh và lời dẫn tại máy. Dùng giọng đã chọn trong Phòng thu. Cần FFmpeg.",
+                "Build a video from scenes, stills, and optional narration. Uses your Studio voice locally. Requires FFmpeg.",
+            )))
+            .child(h_flex().gap_2().flex_wrap()
+                .child(Button::new("compose-format").outline()
+                    .label(if e.project.portrait { self.tr("Dọc 9:16", "Portrait 9:16") } else { self.tr("Ngang 16:9", "Landscape 16:9") })
+                    .on_click(cx.listener(|s, _, _, cx| { s.compose.project.portrait ^= true; cx.notify(); })))
+                .child(Button::new("compose-save").outline().label(self.tr("Lưu bản nháp", "Save local draft"))
+                    .disabled(e.saving || self.store.is_none()).on_click(cx.listener(|s, _, _, cx| s.compose_save(cx)))))
+            .child(h_flex().gap_2().flex_wrap()
+                .child(Button::new("compose-prev").outline().label("‹").disabled(e.index == 0 || e.choosing)
+                    .on_click(cx.listener(|s, _, window, cx| { s.compose.step(-1, false, window, cx); cx.notify(); })))
+                .child(div().text_sm().child(format!("{} {} / {count}", self.tr("Cảnh", "Scene"), e.index + 1)))
+                .child(Button::new("compose-next").outline().label("›").disabled(e.index + 1 >= count || e.choosing)
+                    .on_click(cx.listener(|s, _, window, cx| { s.compose.step(1, false, window, cx); cx.notify(); })))
+                .child(Button::new("compose-earlier").outline().label(self.tr("Đưa lên", "Move earlier")).disabled(e.index == 0 || e.choosing)
+                    .on_click(cx.listener(|s, _, window, cx| { s.compose.step(-1, true, window, cx); cx.notify(); })))
+                .child(Button::new("compose-later").outline().label(self.tr("Đưa xuống", "Move later")).disabled(e.index + 1 >= count || e.choosing)
+                    .on_click(cx.listener(|s, _, window, cx| { s.compose.step(1, true, window, cx); cx.notify(); })))
+                .child(Button::new("compose-add").outline().label(self.tr("Thêm cảnh", "Add scene")).disabled(count >= compose::MAX_SCENES || e.choosing)
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        if s.compose.project.scenes.len() < compose::MAX_SCENES {
+                            s.compose.project = s.compose.snapshot(cx);
+                            s.compose.index += 1;
+                            s.compose.project.scenes.insert(s.compose.index, compose::Scene::default());
+                            s.compose.load(window, cx);
+                            cx.notify();
+                        }
+                    })))
+                .child(Button::new("compose-remove").outline().label(self.tr("Xóa cảnh", "Remove scene")).disabled(count <= 1 || e.choosing)
+                    .on_click(cx.listener(|s, _, window, cx| s.compose_remove(window, cx)))))
+            .child(Input::new(&e.title))
+            .child(Textarea::new(&e.narration).h(px(120.)))
+            .child(h_flex().gap_2().flex_wrap()
+                .child(Button::new("compose-image").outline().label(self.tr("Chọn ảnh…", "Choose image…"))
+                    .disabled(e.choosing).on_click(cx.listener(|s, _, _, cx| s.compose_image(cx))))
+                .child(Button::new("compose-clear").ghost().label(self.tr("Bỏ ảnh", "Clear image"))
+                    .disabled(e.current().image.is_none() || e.choosing)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.compose.project.scenes[s.compose.index].image = None;
+                        cx.notify();
+                    })))
+                .child(div().text_sm().text_color(muted).child(preview.chars().take(96).collect::<String>())))
+            .child(h_flex().gap_2().flex_wrap()
+                .child(Button::new("compose-export").primary().label(self.tr("Xuất MP4…", "Export MP4…"))
+                    .disabled(!ready).on_click(cx.listener(|s, _, _, cx| s.compose_export(cx))))
+                .child(Button::new("compose-cancel").outline().label(self.tr("Dừng xuất", "Cancel export"))
+                    .disabled(e.active.as_ref().is_none_or(|(p, _)| p.cancelled.load(Ordering::Relaxed)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if let Some((p, _)) = &s.compose.active { p.cancelled.store(true, Ordering::Relaxed); }
+                        cx.notify();
+                    }))));
+        if let Some((p, total)) = &e.active {
+            view = view.child(div().text_sm().child(format!(
+                "{}: {} / {total}",
+                self.tr("Đã dựng cảnh", "Scenes rendered"),
+                p.complete.load(Ordering::Relaxed)
+            )));
+        }
+        view
+    }
+
+    fn compose_save(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = &self.store else { return };
+        let root = store.root().to_owned();
+        let project = self.compose.snapshot(cx);
+        self.compose.saving = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { compose::save_draft(&root, &project) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.compose.saving = false;
+                s.message = Some(match result {
+                    Ok(()) => s.tr("Đã lưu bản nháp video.", "Video draft saved.").into(),
+                    Err(error) => format!("{error:#}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn compose_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let original = self.compose.snapshot(cx);
+        let index = self.compose.index;
+        if original.scenes.len() <= 1 {
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            self.tr("Xóa cảnh này?", "Remove this scene?"),
+            None,
+            &[self.tr("Hủy", "Cancel"), self.tr("Xóa", "Remove")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(1) {
+                return;
+            }
+            let _ = this.update_in(cx, |s, window, cx| {
+                if s.compose.index == index
+                    && s.compose.snapshot(cx) == original
+                    && !s.compose.choosing
+                {
+                    s.compose.project = original;
+                    s.compose.project.scenes.remove(index);
+                    s.compose.index = index.min(s.compose.project.scenes.len() - 1);
+                    s.compose.load(window, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn compose_image(&mut self, cx: &mut Context<Self>) {
+        let index = self.compose.index;
+        self.compose.choosing = true;
+        cx.notify();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a JPG, PNG or WebP image".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let Some(path) = picker.await??.and_then(|paths| paths.into_iter().next()) else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                cx.background_executor()
+                    .spawn(async move {
+                        compose::image_kind(&path)?;
+                        Ok(Some(path))
+                    })
+                    .await
+            }
+            .await;
+            let _ = this.update(cx, |s, cx| {
+                s.compose.choosing = false;
+                match result {
+                    Ok(Some(path)) => s.compose.project.scenes[index].image = Some(path),
+                    Ok(None) => {}
+                    Err(error) => s.message = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn compose_export(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(worker) = self.worker.clone() else {
+            return;
+        };
+        let request = Request {
+            engine: self.engine,
+            voice: self.voice.into(),
+            language: Some(self.language.into()),
+            speed: self.speed as f32 / 100.,
+            text: String::new(),
+        };
+        let project = self.compose.snapshot(cx);
+        let total = project.scenes.len();
+        let folder = dirs::video_dir()
+            .or_else(dirs::download_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let picker = cx.prompt_for_new_path(&folder, Some("vie-video.mp4"));
+        let progress = Arc::new(compose::Progress::default());
+        let expected = progress.clone();
+        self.compose.active = Some((expected.clone(), total));
+        self.busy = true;
+        self.message = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let Some(path) = picker.await?? else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let path = if path.extension().is_none() {
+                    path.with_extension("mp4")
+                } else {
+                    path
+                };
+                progress.check()?;
+                worker
+                    .compose(project, request, path.clone(), progress)?
+                    .await
+                    .map_err(|_| anyhow!("The synthesis worker stopped"))??;
+                Ok(Some(path))
+            }
+            .await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                s.compose.active = None;
+                s.message = match result {
+                    Ok(Some(path)) => Some(format!(
+                        "{}: {}",
+                        s.tr("Đã xuất video", "Video exported"),
+                        path.display()
+                    )),
+                    Ok(None) => None,
+                    Err(error) => Some(format!("{error:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                if !this
+                    .update(cx, |s, cx| {
+                        let running = s
+                            .compose
+                            .active
+                            .as_ref()
+                            .is_some_and(|(p, _)| Arc::ptr_eq(p, &expected));
+                        if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}

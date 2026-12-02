@@ -2,7 +2,7 @@
 
 Native GPUI port of Voice Studio. The app calls the pinned Vie Rust core in-process, without Tauri, a webview, a loopback server, or a cloud synthesis service.
 
-The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls, TXT import, saved preferences, and local take history. Batch Studio accepts the old `[P1]` script markers and exports ordered WAVs as a ZIP. Dialogue Studio accepts `[Speaker]:` scripts, assigns voices per speaker, and joins turns into one WAV with adjustable pauses. Subtitle dubbing accepts SRT and WebVTT, retains timing where possible, and saves the generated WAV and adjusted SRT. The pronunciation dictionary accepts the old CSV format and applies saved rules to local synthesis. Documents imports text PDFs, DOCX, and UTF-8 TXT locally, with page or section navigation and speech. Scanned PDFs need OCR beforehand; convert legacy Word .doc to .docx first. Lecture Studio supports local slide drafts, simple document outlines, editable titles and narration, portable project JSON, HTML slides, and narration WAV. It does not use AI outline providers or render lecture video yet. The interface supports Vietnamese and English. See [the migration plan](docs/port-plan.md) for what still needs porting.
+The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls, TXT import, saved preferences, and local take history. Batch Studio accepts the old `[P1]` script markers and exports ordered WAVs as a ZIP. Dialogue Studio accepts `[Speaker]:` scripts, assigns voices per speaker, and joins turns into one WAV with adjustable pauses. Subtitle dubbing accepts SRT and WebVTT, retains timing where possible, and saves the generated WAV and adjusted SRT. The pronunciation dictionary accepts the old CSV format and applies saved rules to local synthesis. Documents imports text PDFs, DOCX, and UTF-8 TXT locally, with page or section navigation and speech. Scanned PDFs need OCR beforehand; convert legacy Word .doc to .docx first. Lecture Studio supports local slide drafts, simple document outlines, editable titles and narration, portable project JSON, HTML slides, and narration WAV. Lecture does not use AI outline providers or render lecture video yet. Compose supports ordered scenes, title cards and optional local JPG/PNG/WebP stills, local narration, and landscape or portrait MP4 export. The interface supports Vietnamese and English. See [the migration plan](docs/port-plan.md) for what still needs porting.
 
 ## Run from source
 
@@ -33,12 +33,16 @@ For Vietnamese Turbo, fetch `vieneu-turbo` instead, select VieNeu Turbo, and set
 
 Completed takes are stored under the OS's local application data directory in `Vie Studio` (override with `VIE_DESKTOP_DATA_DIR`). Take history stores the original script for new takes so it can be restored, along with a short excerpt and playback metadata. Scripts and audio stay in your app-data folder. History can search takes and delete the selected app-owned files without removing exported copies. Generation and export do not send text or audio to a server.
 
+For **Compose → Export MP4**, install FFmpeg on PATH with libx264, AAC, and drawtext with a working default font (typically via fontconfig). No FFmpeg executable is bundled. Silent scenes last two seconds; narrated scenes extend to fit the speech. Saving a local Compose draft records image paths, not copies, so keep the source images available. Legacy Compose templates, AI providers, and project import are not part of this local workflow.
+
 ## Checks
 
 ```sh
 cargo fmt --check
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo check --all-targets
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test
+# Optional MP4 end-to-end test with FFmpeg and ffprobe on PATH.
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test makes_two_ordered_scenes_and_an_audio_stream -- --ignored
 # With the Kokoro pack and runtime set up, write an actual smoke sample.
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run -- --smoke /tmp/vie-smoke.wav
 ```

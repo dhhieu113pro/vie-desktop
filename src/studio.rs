@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::{Artifact, Backend, Request},
-    dialogue, dictionary, subtitles,
+    compose, dialogue, dictionary, subtitles,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -187,7 +187,16 @@ struct Job {
     result: oneshot::Sender<Result<Take>>,
 }
 
+struct ComposeJob {
+    project: compose::Project,
+    request: Request,
+    path: PathBuf,
+    progress: std::sync::Arc<compose::Progress>,
+    result: oneshot::Sender<Result<()>>,
+}
+
 enum WorkerMessage {
+    Compose(Box<ComposeJob>),
     Generate(Job),
     Evict(oneshot::Sender<()>),
 }
@@ -205,6 +214,39 @@ impl StudioWorker {
                 while let Ok(message) = rx.recv() {
                     let job = match message {
                         WorkerMessage::Generate(job) => job,
+                        WorkerMessage::Compose(job) => {
+                            let job = *job;
+                            let outcome = (|| -> Result<()> {
+                                let dict = if job.project.narrated() {
+                                    Some(dictionary::Dictionary::load(TakeStore::open()?.root())?)
+                                } else {
+                                    None
+                                };
+                                compose::render(
+                                    job.project,
+                                    &job.request,
+                                    &job.path,
+                                    &job.progress,
+                                    |mut request| {
+                                        if backend.is_none() {
+                                            backend = Some(Backend::from_env()?);
+                                        }
+                                        if let Some(dict) = &dict
+                                            && let std::borrow::Cow::Owned(text) =
+                                                dict.apply(&request.text)
+                                        {
+                                            request.text = text;
+                                        }
+                                        backend
+                                            .as_mut()
+                                            .expect("backend initialized")
+                                            .synthesize(request)
+                                    },
+                                )
+                            })();
+                            let _ = job.result.send(outcome);
+                            continue;
+                        }
                         WorkerMessage::Evict(done) => {
                             backend = None;
                             let _ = done.send(());
@@ -285,6 +327,26 @@ impl StudioWorker {
         original: String,
     ) -> Result<oneshot::Receiver<Result<Take>>> {
         self.submit(request, Operation::Subtitles(job, original))
+    }
+
+    pub fn compose(
+        &self,
+        project: compose::Project,
+        request: Request,
+        path: PathBuf,
+        progress: std::sync::Arc<compose::Progress>,
+    ) -> Result<oneshot::Receiver<Result<()>>> {
+        let (result, receiver) = oneshot::channel();
+        self.0
+            .send(WorkerMessage::Compose(Box::new(ComposeJob {
+                project,
+                request,
+                path,
+                progress,
+                result,
+            })))
+            .map_err(|_| anyhow!("The synthesis worker stopped"))?;
+        Ok(receiver)
     }
 
     pub fn evict(&self) -> Result<oneshot::Receiver<()>> {
