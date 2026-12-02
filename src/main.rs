@@ -107,6 +107,7 @@ struct Studio {
     batch_cancel: Option<Arc<AtomicBool>>,
     batch_takes: Vec<batch::ResultItem>,
     batch_snapshot: Option<batch::Snapshot>,
+    batch_archive: Option<(Arc<batch::ArchiveProgress>, usize)>,
     batch_captions: bool,
     batch_total: usize,
     engine: Engine,
@@ -224,6 +225,7 @@ impl Studio {
             batch_cancel: None,
             batch_takes: Vec::new(),
             batch_snapshot: None,
+            batch_archive: None,
             batch_captions: false,
             batch_total: 0,
             engine: prefs.engine,
@@ -525,11 +527,15 @@ impl Studio {
         .detach();
     }
 
-    fn export_batch(&mut self, cx: &mut Context<Self>) {
+    fn export_batch(&mut self, format: batch::ArchiveAudio, cx: &mut Context<Self>) {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        if self.batch_takes.is_empty() {
+        if self.batch_takes.is_empty()
+            || self.batch_cancel.is_some()
+            || self.batch_archive.is_some()
+            || self.deleting
+        {
             return;
         }
         let files: Vec<_> = self
@@ -546,7 +552,17 @@ impl Studio {
             })
             .collect();
         let directory = dirs::download_dir().unwrap_or_else(|| store.root().to_owned());
-        let picker = cx.prompt_for_new_path(&directory, Some("vie-batch.zip"));
+        let filename = if format == batch::ArchiveAudio::Mp3 {
+            "vie-batch-mp3.zip"
+        } else {
+            "vie-batch-wav.zip"
+        };
+        let picker = cx.prompt_for_new_path(&directory, Some(filename));
+        let progress = Arc::new(batch::ArchiveProgress::default());
+        let watch = progress.clone();
+        self.batch_archive = Some((watch.clone(), files.len()));
+        self.message = None;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = async {
                 let Some(path) = picker.await?? else {
@@ -557,42 +573,46 @@ impl Studio {
                 } else {
                     path
                 };
-                if !path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-                {
-                    anyhow::bail!("Choose a .zip filename.");
-                }
-                let canonical = path.canonicalize().ok();
-                if files
-                    .iter()
-                    .flat_map(|item| std::iter::once(&item.wav).chain(item.srt.iter()))
-                    .any(|source| {
-                        source == &path
-                            || canonical
-                                .as_ref()
-                                .zip(source.canonicalize().ok().as_ref())
-                                .is_some_and(|(a, b)| a == b)
-                    })
-                {
-                    anyhow::bail!("Choose a different path from the source WAV files.");
-                }
                 cx.background_executor()
-                    .spawn(async move { batch::export(&path, &files) })
+                    .spawn(async move { batch::export(&path, &files, format, &progress) })
                     .await?;
                 Ok(true)
             }
             .await;
             let _ = this.update(cx, |state, cx| {
+                state.batch_archive = None;
                 match result {
                     Ok(true) => {
                         state.message = Some(state.tr("Đã xuất ZIP.", "ZIP exported.").into())
                     }
-                    Ok(false) => return,
+                    Ok(false) => {}
                     Err(err) => state.message = Some(format!("{err:#}")),
                 }
                 cx.notify();
             });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                if !this
+                    .update(cx, |s, cx| {
+                        let running = s
+                            .batch_archive
+                            .as_ref()
+                            .is_some_and(|(p, _)| Arc::ptr_eq(p, &watch));
+                        if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -612,6 +632,10 @@ impl Studio {
         });
         let completed = same && self.batch_total > 0 && self.batch_takes.len() == self.batch_total;
         let resumable = same && !self.batch_takes.is_empty() && !completed;
+        let can_export = !self.batch_takes.is_empty()
+            && self.batch_cancel.is_none()
+            && self.batch_archive.is_none()
+            && !self.deleting;
         let mut content = v_flex().gap_4()
             .child(div().text_2xl().font_semibold().child(self.tr("Tạo hàng loạt", "Batch Studio")))
             .child(div().text_sm().text_color(muted).child(self.tr(
@@ -627,7 +651,7 @@ impl Studio {
             .child(div().text_sm().text_color(muted).child(format!(
                 "{}: {count} / 100 · {}: {}", self.tr("Đoạn", "Items"),
                 self.tr("Bỏ qua mốc trống", "Empty markers"), parsed.empty_markers)))
-            .child(h_flex().gap_3()
+            .child(h_flex().gap_3().flex_wrap()
                 .child(Button::new("run-batch").primary()
                     .label(if resumable { self.tr("Tiếp tục / thử lại", "Resume / retry") } else { self.tr("Tạo hàng loạt", "Generate batch") })
                     .disabled(count == 0 || count > 100 || completed || self.busy || self.worker.is_none() || self.store.is_none())
@@ -638,14 +662,42 @@ impl Studio {
                         if let Some(cancel) = &s.batch_cancel { cancel.store(true, Ordering::Relaxed); }
                         cx.notify();
                     })))
-                .child(Button::new("export-batch").outline().label(self.tr("Xuất ZIP", "Export ZIP"))
-                    .disabled(self.batch_takes.is_empty() || self.batch_cancel.is_some())
-                    .on_click(cx.listener(|s, _, _, cx| s.export_batch(cx))))
+                .child(Button::new("export-batch-wav").outline().label(self.tr("ZIP WAV", "WAV ZIP"))
+                    .disabled(!can_export)
+                    .on_click(cx.listener(|s, _, _, cx| s.export_batch(batch::ArchiveAudio::Wav, cx))))
+                .child(Button::new("export-batch-mp3").outline().label(self.tr("ZIP MP3", "MP3 ZIP"))
+                    .disabled(!can_export)
+                    .on_click(cx.listener(|s, _, _, cx| s.export_batch(batch::ArchiveAudio::Mp3, cx))))
                 .child(Button::new("reset-batch").ghost().label(self.tr("Xóa kết quả khỏi danh sách", "Clear result list"))
                     .disabled(self.busy || self.batch_snapshot.is_none())
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.batch_snapshot = None; s.batch_takes.clear(); s.batch_total = 0; s.message = None; cx.notify();
                     }))));
+        if let Some((progress, total)) = &self.batch_archive {
+            content = content.child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().text_sm().child(format!(
+                        "{}: {} / {}",
+                        self.tr("Đang ghi ZIP", "Writing ZIP"),
+                        progress.complete.load(Ordering::Relaxed),
+                        total
+                    )))
+                    .child(
+                        Button::new("cancel-archive")
+                            .outline()
+                            .label(self.tr("Hủy xuất ZIP", "Cancel ZIP"))
+                            .disabled(progress.cancelled.load(Ordering::Relaxed))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if let Some((p, _)) = &s.batch_archive {
+                                    p.cancelled.store(true, Ordering::Relaxed);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
         if self.batch_total > 0 {
             content = content.child(div().text_sm().child(format!(
                 "{}: {} / {}",

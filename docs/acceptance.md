@@ -9,7 +9,7 @@ The native GPUI client is available on the private repository's `main`. It is no
 | Studio, Batch, Dialogue and History | GPUI produced and retained audio takes, including ordered dialogue, Batch stop/resume and same-base WAV/SRT, and history search, restore and scoped deletion. |
 | Documents and Lecture | The GPUI reader opened a multipage PDF and rendered a selected page. Lecture restored a local draft and generated a single ordered narration WAV. |
 | Compose and MP4 | GPUI saved reordered scenes. FFmpeg tests checked codecs, scene order, visible lecture bullets, captions, and audio alignment. Video dubbing preserved the source file. |
-| Audio export | The FFmpeg integration test encoded a saved WAV to MP3 without modifying it and left no output on failure. |
+| Audio export | The FFmpeg integration test encoded saved WAVs to MP3 without modifying them, paired correctly numbered MP3 and SRT files in a ZIP, and left no output on failure. |
 | Model Setup | The app installed the official checksummed packs. Kokoro, VieNeu Turbo and Supertonic 3 produced non-silent mono PCM at 24, 48 and 44.1 kHz respectively. This is a functionality check, not a verified no-network run. |
 
 Normal Rust tests do not execute ONNX. With FFmpeg and ffprobe installed, `cargo test -- --ignored` exercises exported files using synthetic PCM by default. Keep the real-voice test overrides unset until offline runtime verification is cleared.

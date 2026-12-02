@@ -58,7 +58,8 @@ impl Studio {
                                     .disabled(
                                         self.deleting
                                             || self.video_export.is_some()
-                                            || self.mp3_exporting,
+                                            || self.mp3_exporting
+                                            || self.batch_archive.is_some(),
                                     )
                                     .on_click(cx.listener(move |s, _, window, cx| {
                                         s.delete_take(delete.clone(), window, cx)
@@ -153,7 +154,11 @@ impl Studio {
         let Some(store) = self.store.clone() else {
             return;
         };
-        if self.deleting || self.video_export.is_some() || self.mp3_exporting {
+        if self.deleting
+            || self.video_export.is_some()
+            || self.mp3_exporting
+            || self.batch_archive.is_some()
+        {
             return;
         }
         self.deleting = true;

@@ -1,11 +1,12 @@
 use std::{
     fs::File,
+    io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crate::subtitles::{Cue, MAX_CUES};
 use anyhow::{Result, ensure};
-use std::io::Write as _;
 
 #[derive(PartialEq, Eq)]
 pub struct Snapshot {
@@ -191,7 +192,50 @@ pub fn caption_cues(text: &str) -> Result<Vec<Cue>> {
     Ok(captions)
 }
 
-pub fn export(path: &Path, files: &[ExportItem]) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveAudio {
+    Wav,
+    Mp3,
+}
+
+impl ArchiveAudio {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::Mp3 => "mp3",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ArchiveProgress {
+    pub cancelled: AtomicBool,
+    pub complete: AtomicUsize,
+}
+
+pub fn export(
+    path: &Path,
+    files: &[ExportItem],
+    format: ArchiveAudio,
+    progress: &ArchiveProgress,
+) -> Result<()> {
+    crate::media::check(&progress.cancelled)?;
+    ensure!(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")),
+        "Choose a .zip output filename."
+    );
+    ensure!(
+        path.symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "Choose a new ZIP filename; existing files cannot be replaced."
+    );
+    ensure!(
+        !files.is_empty()
+            && files.windows(2).all(|w| w[0].index < w[1].index)
+            && files.last().is_some_and(|f| f.index < 100),
+        "No valid ordered batch items to export."
+    );
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -200,34 +244,55 @@ pub fn export(path: &Path, files: &[ExportItem]) -> Result<()> {
     let mut zip = zip::ZipWriter::new(temp.as_file_mut());
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for item in files {
-        let label =
-            if item.label.strip_prefix('P').is_some_and(|digits| {
-                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-            }) {
-                &item.label
-            } else {
-                "intro"
-            };
+    let mut buffer = vec![0; 256 * 1024];
+    for (i, item) in files.iter().enumerate() {
+        crate::media::check(&progress.cancelled)?;
+        let label = if item.label.strip_prefix('P').is_some_and(|digits| {
+            (1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            &item.label
+        } else {
+            "intro"
+        };
         let name = format!("{:03}-{label}", item.index + 1);
-        zip.start_file(format!("{name}.wav"), options)?;
-        std::io::copy(&mut File::open(&item.wav)?, &mut zip)?;
+        let mp3 = (format == ArchiveAudio::Mp3)
+            .then(tempfile::tempdir)
+            .transpose()?;
+        let encoded;
+        let audio = if let Some(dir) = &mp3 {
+            encoded = dir.path().join("item.mp3");
+            crate::audio_export::mp3(&item.wav, &encoded, &progress.cancelled)?;
+            &encoded
+        } else {
+            &item.wav
+        };
+        zip.start_file(format!("{name}.{}", format.extension()), options)?;
+        let mut audio = File::open(audio)?;
+        loop {
+            crate::media::check(&progress.cancelled)?;
+            let n = audio.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            zip.write_all(&buffer[..n])?;
+        }
         if let Some(path) = &item.srt {
             let text = crate::text_import::read_ext(path, "srt")?;
             zip.start_file(format!("{name}.srt"), options)?;
             zip.write_all(b"\xef\xbb\xbf")?;
             zip.write_all(text.as_bytes())?;
         }
+        progress.complete.store(i + 1, Ordering::Relaxed);
     }
     zip.finish()?;
-    temp.persist(path)?;
+    crate::media::check(&progress.cancelled)?;
+    temp.persist_noclobber(path)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read as _;
 
     #[test]
     fn keeps_preamble_multiline_content_emotion_tags_and_duplicate_marks_in_order() {
@@ -270,6 +335,8 @@ mod tests {
                     srt: Some(srt),
                 },
             ],
+            ArchiveAudio::Wav,
+            &ArchiveProgress::default(),
         )
         .unwrap();
         let mut zip = zip::ZipArchive::new(File::open(output).unwrap()).unwrap();
@@ -290,6 +357,120 @@ mod tests {
             .unwrap();
         assert!(text.starts_with("\u{feff}1\n"));
         assert!(text.contains("Chào."));
+    }
+
+    #[test]
+    fn cannot_publish_cancelled_or_invalid_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("batch.zip");
+        let file = tmp.path().join("owned.wav");
+        let make = |index| ExportItem {
+            index,
+            label: "P1".into(),
+            wav: file.clone(),
+            srt: None,
+        };
+        let progress = ArchiveProgress::default();
+        assert!(export(&path, &[make(0), make(0)], ArchiveAudio::Wav, &progress).is_err());
+        assert!(!path.exists());
+        assert!(export(&path, &[make(0)], ArchiveAudio::Wav, &progress).is_err());
+        assert!(!path.exists());
+        std::fs::write(&file, b"original").unwrap();
+        progress.cancelled.store(true, Ordering::Relaxed);
+        assert!(export(&path, &[make(0)], ArchiveAudio::Wav, &progress).is_err());
+        assert!(!path.exists());
+        progress.cancelled.store(false, Ordering::Relaxed);
+        std::fs::write(&path, b"keep").unwrap();
+        assert!(export(&path, &[make(0)], ArchiveAudio::Wav, &progress).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libmp3lame, plus ffprobe"]
+    fn archives_mp3_with_matching_captions_and_stable_original_indices() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("voice.wav");
+        let caption = root.path().join("voice.srt");
+        let path = root.path().join("batch.zip");
+        let mut wav = hound::WavWriter::create(
+            &source,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 24_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..12_000 {
+            wav.write_sample(((i % 100) as i16 - 50) * 220).unwrap();
+        }
+        wav.finalize().unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let text = "1\n00:00:00,000 --> 00:00:00,500\nXin chào.\n";
+        std::fs::write(&caption, text).unwrap();
+        let mut files = [
+            ExportItem {
+                index: 0,
+                label: "P7".into(),
+                wav: source.clone(),
+                srt: Some(caption.clone()),
+            },
+            ExportItem {
+                index: 4,
+                label: "P7".into(),
+                wav: source.clone(),
+                srt: Some(caption),
+            },
+        ];
+        let progress = ArchiveProgress::default();
+        export(&path, &files, ArchiveAudio::Mp3, &progress).unwrap();
+        assert_eq!(progress.complete.load(Ordering::Relaxed), 2);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        let mut archive = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            archive.file_names().collect::<Vec<_>>(),
+            ["001-P7.mp3", "001-P7.srt", "005-P7.mp3", "005-P7.srt"]
+        );
+        for name in ["001-P7", "005-P7"] {
+            let mut srt = String::new();
+            archive
+                .by_name(&format!("{name}.srt"))
+                .unwrap()
+                .read_to_string(&mut srt)
+                .unwrap();
+            assert_eq!(srt, format!("\u{feff}{text}"));
+            let mut file = File::create(root.path().join("observed.mp3")).unwrap();
+            std::io::copy(
+                &mut archive.by_name(&format!("{name}.mp3")).unwrap(),
+                &mut file,
+            )
+            .unwrap();
+            drop(file);
+            let probe: serde_json::Value = serde_json::from_slice(
+                &crate::media::ffprobe(
+                    root.path(),
+                    ["-show_streams", "-of", "json", "observed.mp3"],
+                    &progress.cancelled,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(probe["streams"][0]["codec_name"], "mp3");
+            assert_eq!(probe["streams"][0]["sample_rate"], "24000");
+        }
+        files[1].srt = Some(root.path().join("missing.srt"));
+        let failed = root.path().join("failed.zip");
+        assert!(
+            export(
+                &failed,
+                &files,
+                ArchiveAudio::Mp3,
+                &ArchiveProgress::default()
+            )
+            .is_err()
+        );
+        assert!(!failed.exists());
     }
 
     #[test]
