@@ -5,6 +5,8 @@ mod dialogue_view;
 mod dictionary;
 mod dictionary_view;
 mod history_view;
+mod models;
+mod models_view;
 mod preferences;
 mod studio;
 mod subtitles;
@@ -87,6 +89,8 @@ struct Studio {
     language: &'static str,
     speed: i32,
     store: Option<TakeStore>,
+    model_install: Option<(Engine, Arc<models::Progress>)>,
+    model_remove: bool,
     worker: Option<StudioWorker>,
     takes: Vec<Take>,
     history_query: Entity<InputState>,
@@ -190,6 +194,8 @@ impl Studio {
             language: prefs.language(),
             speed: prefs.speed(),
             store,
+            model_install: None,
+            model_remove: false,
             worker,
             takes,
             history_query,
@@ -780,49 +786,6 @@ impl Studio {
                             ),
                     ),
             )
-    }
-
-    fn setup(&self, cx: &App) -> impl IntoElement + use<> {
-        let mut info = v_flex()
-            .gap_3()
-            .child(
-                div()
-                    .text_2xl()
-                    .font_semibold()
-                    .child(self.tr("Thiết lập", "Setup")),
-            )
-            .child(div().child(self.tr(
-                "Vie sử dụng mô hình và thư viện ONNX Runtime trên máy. Xem README để cài đặt.",
-                "Vie uses local model files and ONNX Runtime. See the README for setup.",
-            )));
-        for (name, example) in [
-            ("VIE_MODELS_DIR", "models/"),
-            (
-                "ORT_DYLIB_PATH",
-                "libonnxruntime.so / .dylib / onnxruntime.dll",
-            ),
-            ("SEA_G2P_LIB", "Turbo only / chỉ cho Turbo"),
-        ] {
-            let value = std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-            info = info.child(
-                v_flex()
-                    .gap_1()
-                    .p_3()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded_lg()
-                    .child(div().font_semibold().child(name))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(value.unwrap_or_else(|| {
-                                format!("{} · {example}", self.tr("Chưa đặt", "Not set"))
-                            })),
-                    ),
-            );
-        }
-        info
     }
 }
 

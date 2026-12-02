@@ -187,17 +187,30 @@ struct Job {
     result: oneshot::Sender<Result<Take>>,
 }
 
+enum WorkerMessage {
+    Generate(Job),
+    Evict(oneshot::Sender<()>),
+}
+
 #[derive(Clone)]
-pub struct StudioWorker(mpsc::Sender<Job>);
+pub struct StudioWorker(mpsc::Sender<WorkerMessage>);
 
 impl StudioWorker {
     pub fn start() -> Result<Self> {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<WorkerMessage>();
         std::thread::Builder::new()
             .name("vie-synthesis".into())
             .spawn(move || {
                 let mut backend = None;
-                while let Ok(job) = rx.recv() {
+                while let Ok(message) = rx.recv() {
+                    let job = match message {
+                        WorkerMessage::Generate(job) => job,
+                        WorkerMessage::Evict(done) => {
+                            backend = None;
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
                     let outcome = (|| -> Result<Take> {
                         if backend.is_none() {
                             backend = Some(Backend::from_env()?);
@@ -272,6 +285,14 @@ impl StudioWorker {
         self.submit(request, Operation::Subtitles(job, original))
     }
 
+    pub fn evict(&self) -> Result<oneshot::Receiver<()>> {
+        let (done, receiver) = oneshot::channel();
+        self.0
+            .send(WorkerMessage::Evict(done))
+            .map_err(|_| anyhow!("The synthesis worker stopped"))?;
+        Ok(receiver)
+    }
+
     fn submit(
         &self,
         request: Request,
@@ -279,11 +300,11 @@ impl StudioWorker {
     ) -> Result<oneshot::Receiver<Result<Take>>> {
         let (result, receiver) = oneshot::channel();
         self.0
-            .send(Job {
+            .send(WorkerMessage::Generate(Job {
                 request,
                 operation,
                 result,
-            })
+            }))
             .map_err(|_| anyhow!("The synthesis worker stopped"))?;
         Ok(receiver)
     }

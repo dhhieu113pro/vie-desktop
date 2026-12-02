@@ -8,6 +8,8 @@ publish = false
 anyhow = "1"
 csv = "1.4"
 regex = "1.12"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+sha2 = "0.10"
 dirs = "6"
 futures-channel = "0.3"
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "57db94a3eaa74709237dfb37c61e764759b1906e" }
@@ -17,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 vie-core = { git = "https://github.com/dhhieu113pro/vie", rev = "0a884ae8a577d15b433591735f07c38c6052491c", features = ["kokoro", "vieneu", "supertonic"] }
-zip = { version = "2.6.1", default-features = false }
+zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
 
 # Vie’s native MSVC distribution uses this upstream patch for SoXR discovery.
 [patch.crates-io]

@@ -494,7 +494,15 @@ impl Engine {
         self != Self::Turbo
     }
 
-    fn required_model_file(self) -> &'static str {
+    pub(crate) fn model_id(self) -> &'static str {
+        match self {
+            Self::Turbo => "vieneu-turbo",
+            Self::Kokoro => "kokoro",
+            Self::Supertonic => "supertonic-3",
+        }
+    }
+
+    pub(crate) fn required_model_file(self) -> &'static str {
         match self {
             Self::Turbo => "vieneu_turbo/config.json",
             Self::Kokoro => "kokoro/onnx/model.onnx",
@@ -569,49 +577,47 @@ impl LoadedEngine {
 }
 
 pub struct Backend {
-    models_root: PathBuf,
+    roots: crate::models::Roots,
+    loaded_root: Option<PathBuf>,
     // Cache only the currently selected model to cap process memory usage.
     loaded: Option<LoadedEngine>,
 }
 
 impl Backend {
     pub fn from_env() -> Result<Self> {
-        let models_root = match std::env::var_os("VIE_MODELS_DIR") {
-            Some(path) if !path.is_empty() => PathBuf::from(path),
-            _ => std::env::current_dir()
-                .context("Find the app's working directory")?
-                .join("models"),
-        };
+        let data = crate::studio::TakeStore::open()?;
         Ok(Self {
-            models_root,
+            roots: crate::models::Roots::from_env(data.root().to_owned())?,
+            loaded_root: None,
             loaded: None,
         })
     }
 
     pub fn synthesize(&mut self, request: Request) -> Result<Artifact> {
         request.validate()?;
-        if self.loaded.as_ref().map(LoadedEngine::kind) != Some(request.engine) {
+        let (source, models_root) = self.roots.resolve(request.engine);
+        if source == crate::models::Source::Missing {
+            bail!(
+                "{} model not found at {}. Use Setup to install it or point VIE_MODELS_DIR at a model directory.",
+                request.engine.label(),
+                models_root.display()
+            );
+        }
+        if self.loaded.as_ref().map(LoadedEngine::kind) != Some(request.engine)
+            || self.loaded_root.as_ref() != Some(&models_root)
+        {
             self.loaded = None;
-            let model_file = self.models_root.join(request.engine.required_model_file());
-            if !model_file.is_file() {
-                bail!(
-                    "{} model files were not found at {}. Set VIE_MODELS_DIR to your installed Vie models directory.",
-                    request.engine.label(),
-                    model_file.display()
-                );
-            }
+            self.loaded_root = None;
             let ort = OrtEnv::from_env().map_err(anyhow::Error::msg).context(
                 "Initialize ONNX Runtime (set ORT_DYLIB_PATH to a compatible shared library before launching Vie)",
             )?;
             let loaded = match request.engine {
-                Engine::Turbo => vieneu::engine::Engine::load_with_ort(&self.models_root, ort)
+                Engine::Turbo => vieneu::engine::Engine::load_with_ort(&models_root, ort)
                     .map(|engine| LoadedEngine::Turbo(Box::new(engine))),
-                Engine::Kokoro => {
-                    kokoro::KokoroEngine::load(&self.models_root.join("kokoro"), &ort)
-                        .map(|engine| LoadedEngine::Kokoro(Box::new(engine)))
-                }
+                Engine::Kokoro => kokoro::KokoroEngine::load(&models_root.join("kokoro"), &ort)
+                    .map(|engine| LoadedEngine::Kokoro(Box::new(engine))),
                 Engine::Supertonic => {
-                    supertonic::SupertonicEngine::load(&self.models_root.join("supertonic"), &ort)
+                    supertonic::SupertonicEngine::load(&models_root.join("supertonic"), &ort)
                         .map(|engine| LoadedEngine::Supertonic(Box::new(engine)))
                 }
             }
@@ -620,10 +626,11 @@ impl Backend {
                 format!(
                     "Load {} from {}",
                     request.engine.label(),
-                    self.models_root.display()
+                    models_root.display()
                 )
             })?;
             self.loaded = Some(loaded);
+            self.loaded_root = Some(models_root.clone());
         }
 
         let language = request.language.as_deref().filter(|code| *code != "auto");
@@ -632,7 +639,7 @@ impl Backend {
         let (pcm, sample_rate) = match self.loaded.as_mut() {
             Some(LoadedEngine::Turbo(engine)) => {
                 let (pcm, _frames) = engine
-                    .synthesize(text, voice, &self.models_root)
+                    .synthesize(text, voice, &models_root)
                     .map_err(anyhow::Error::msg)?;
                 (pcm, vieneu::engine::EngineKind::Turbo.sample_rate())
             }

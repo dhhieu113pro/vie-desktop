@@ -1,0 +1,288 @@
+use super::*;
+
+impl Studio {
+    pub(super) fn setup(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let roots = self
+            .store
+            .as_ref()
+            .and_then(|store| models::Roots::from_env(store.root().to_owned()).ok());
+        let mut view = v_flex().gap_4()
+            .child(div().text_2xl().font_semibold().child(self.tr("Thiết lập bộ máy", "Model setup")))
+            .child(div().text_sm().text_color(muted).child(self.tr(
+                "Tải bộ máy và giọng chính thức. Văn bản và âm thanh vẫn ở trên máy.",
+                "Install official engine and voice packs. Your scripts and audio stay on this computer.",
+            )));
+        if roots.as_ref().is_some_and(models::Roots::has_override) {
+            view = view.child(div().text_sm().text_color(muted).child(self.tr(
+                "Đang dùng VIE_MODELS_DIR. Bỏ biến này và khởi động lại để tải bản do Vie quản lý.",
+                "VIE_MODELS_DIR is set. Unset it and restart to use app-managed packs.",
+            )));
+        }
+        for (index, &engine) in Engine::ALL.iter().enumerate() {
+            let active = self
+                .model_install
+                .as_ref()
+                .filter(|(current, _)| engine == *current);
+            let (source, path) = roots
+                .as_ref()
+                .map(|r| r.resolve(engine))
+                .unwrap_or_else(|| (models::Source::Missing, PathBuf::new()));
+            let missing_runtime = models::runtime_missing(engine);
+            let status = match source {
+                models::Source::Configured => {
+                    self.tr("Tệp mô hình đã cấu hình", "Configured files found")
+                }
+                models::Source::Installed => self.tr("Đã cài đặt vào Vie", "Installed by Vie"),
+                models::Source::Developer => {
+                    self.tr("Tìm thấy mô hình cục bộ", "Local development files found")
+                }
+                models::Source::Missing => self.tr("Chưa có bộ máy", "Not installed"),
+            };
+            let summary = format!(
+                "{status} · {}",
+                match engine {
+                    Engine::Kokoro => "~316 MB",
+                    Engine::Turbo => "~406 MB",
+                    Engine::Supertonic => "~373 MB",
+                }
+            );
+            let mut row = v_flex()
+                .p_3()
+                .gap_2()
+                .border_1()
+                .border_color(border)
+                .rounded_lg()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().font_semibold().child(engine.label()))
+                                .child(div().text_sm().text_color(muted).child(summary)),
+                        )
+                        .child(
+                            Button::new(("download-model", index))
+                                .primary()
+                                .label(self.tr("Tải và cài đặt", "Download and install"))
+                                .disabled(
+                                    roots.as_ref().is_none_or(models::Roots::has_override)
+                                        || self.busy
+                                        || self.model_install.is_some()
+                                        || self.model_remove
+                                        || source != models::Source::Missing,
+                                )
+                                .on_click(cx.listener(move |state, _, _, cx| {
+                                    state.download_model(engine, cx)
+                                })),
+                        ),
+                );
+            if source == models::Source::Installed {
+                row = row.child(
+                    Button::new(("remove-model", index))
+                        .outline()
+                        .label(self.tr("Xóa bản tải xuống", "Remove installed pack"))
+                        .disabled(
+                            self.busy
+                                || self.model_remove
+                                || self.model_install.is_some()
+                                || self.worker.is_none(),
+                        )
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            state.remove_model(engine, window, cx)
+                        })),
+                );
+            }
+            if let Some(name) = missing_runtime {
+                row = row.child(div().text_sm().text_color(muted).child(format!(
+                    "{} {name}",
+                    self.tr(
+                        "Để tạo giọng nói, hãy cấu hình",
+                        "To generate speech, configure"
+                    )
+                )));
+            }
+            if !path.as_os_str().is_empty() {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(path.display().to_string()),
+                );
+            }
+            if let Some((_, progress)) = active {
+                let phase = progress.phase.load(Ordering::Relaxed);
+                let received = progress.received.load(Ordering::Relaxed);
+                let total = progress.total.load(Ordering::Relaxed);
+                let cancel = progress.cancelled.load(Ordering::Relaxed);
+                let action = if cancel {
+                    self.tr("Đang hủy…", "Cancelling…")
+                } else {
+                    match phase {
+                        models::TRANSFERRING => {
+                            self.tr("Đang tải và kiểm tra…", "Downloading and verifying…")
+                        }
+                        models::EXTRACTING => self.tr("Đang giải nén…", "Extracting…"),
+                        models::FINISHING => self.tr("Đang hoàn tất…", "Finishing…"),
+                        _ => self.tr("Đang đọc danh mục…", "Reading catalog…"),
+                    }
+                };
+                let message = if total == 0 {
+                    action.to_owned()
+                } else {
+                    format!(
+                        "{action} {:.1} / {:.1} MB",
+                        received as f64 / 1_000_000.,
+                        total as f64 / 1_000_000.
+                    )
+                };
+                row = row.child(
+                    h_flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_sm().child(message))
+                        .child(
+                            Button::new("cancel-model")
+                                .outline()
+                                .label(self.tr("Hủy tải", "Cancel download"))
+                                .disabled(cancel || phase == models::FINISHING)
+                                .on_click(cx.listener(|state, _, _, cx| {
+                                    if let Some((_, progress)) = &state.model_install {
+                                        progress.cancelled.store(true, Ordering::Relaxed);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            view = view.child(row);
+        }
+        view.child(div().text_sm().text_color(muted).child(self.tr(
+            "Thư viện ONNX Runtime và SEA G2P được cài riêng. Xem README để biết cách thiết lập.",
+            "ONNX Runtime and Turbo’s G2P library are installed separately. See the README.",
+        )))
+    }
+
+    fn remove_model(&mut self, engine: Engine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.model_remove || self.model_install.is_some() {
+            return;
+        }
+        let (Some(store), Some(worker)) = (self.store.as_ref(), self.worker.clone()) else {
+            return;
+        };
+        let Ok(roots) = models::Roots::from_env(store.root().to_owned()) else {
+            return;
+        };
+        if roots.resolve(engine).0 != models::Source::Installed {
+            return;
+        }
+        self.model_remove = true;
+        // Prevent a generation queued from another page from reopening this pack
+        // between eviction and removal. The reader remains usable after removal.
+        self.busy = true;
+        let title = format!("{} {}?", self.tr("Xóa bộ máy", "Remove"), engine.label());
+        let confirm = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(self.tr(
+                "Bản thu và mô hình riêng không bị xóa.",
+                "Takes and externally managed models are kept.",
+            )),
+            &[self.tr("Hủy", "Cancel"), self.tr("Xóa", "Remove")],
+            cx,
+        );
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                if confirm.await != Ok(1) {
+                    return Ok::<_, anyhow::Error>(false);
+                }
+                worker
+                    .evict()?
+                    .await
+                    .map_err(|_| anyhow!("The synthesis worker stopped"))?;
+                cx.background_executor()
+                    .spawn(async move { models::remove_managed(&roots, engine) })
+                    .await?;
+                Ok(true)
+            }
+            .await;
+            let _ = this.update(cx, |state, cx| {
+                state.busy = false;
+                state.model_remove = false;
+                match result {
+                    Ok(true) => {
+                        state.message =
+                            Some(state.tr("Đã xóa bộ máy.", "Model pack removed.").into())
+                    }
+                    Ok(false) => {}
+                    Err(error) => state.message = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn download_model(&mut self, engine: Engine, cx: &mut Context<Self>) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if self.busy || self.model_install.is_some() || self.model_remove {
+            return;
+        }
+        let roots = match models::Roots::from_env(store.root().to_owned()) {
+            Ok(roots) if !roots.has_override() => roots,
+            _ => return,
+        };
+        if roots.resolve(engine).0 != models::Source::Missing {
+            return;
+        }
+        let progress = Arc::new(models::Progress::default());
+        self.model_install = Some((engine, progress.clone()));
+        self.message = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { models::install(&roots, engine, &progress) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.model_install = None;
+                state.message = Some(match result {
+                    Ok(_) => format!(
+                        "{}: {}",
+                        state.tr("Đã cài bộ máy", "Model installed"),
+                        engine.label()
+                    ),
+                    Err(error) => format!("{error:#}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                if !this
+                    .update(cx, |state, cx| {
+                        if state.model_install.is_none() {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
