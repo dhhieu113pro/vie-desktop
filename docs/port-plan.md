@@ -1,0 +1,30 @@
+# Voice Studio migration plan
+
+## Baseline and decisions
+
+The Tauri binary in [vieneu-rs](https://github.com/dhhieu113pro/vieneu-rs/tree/8bb5181da54bcf1aa1253ad453c5ddbdec7c72dd) serves `cit-ui/dist` over loopback. Its live Studio starts in `cit-ui/src/features/tts/TtsStudio.tsx`. The older Vue screen is not the source of truth for this port.
+
+- Use [GPUI Kit](https://github.com/longbridge/gpui-kit/tree/57db94a3eaa74709237dfb37c61e764759b1906e) for the actual desktop widgets and window. Preserve the Studio's editor, engine/voice controls, history, and shared transport layout rather than embedding the React app.
+- Use the [Vie Rust core](https://github.com/dhhieu113pro/vie/tree/0a884ae8a577d15b433591735f07c38c6052491c) as a Cargo dependency. It provides local inference, not the old Studio's web, job, or project APIs.
+- Run synthesis on one dedicated worker. Pass a request snapshot with text, model, voice, language and speed; do not share GPUI state with inference. Retain one loaded model at a time.
+- Keep the existing Tauri Studio and its data untouched. Write only to the new app's data directory. No automatic legacy migration or reuse of authentication/remote-access settings.
+- Keep bundled dependencies and model files out of Git. Validate upstream model/runtime licenses before packaging them for distribution.
+
+## Scope and order
+
+| Existing workflow | GPUI migration |
+| --- | --- |
+| Main text-to-speech, engine switch, voice selection, language, speed | First slice: native multiline editor and engine-aware controls, backed by VieNeu Turbo, Kokoro and Supertonic |
+| Shared transport, WAV export, saved takes | First slice: play/pause, native Save dialog, local JSON/WAV history |
+| Settings, runtime and model manager | First slice exposes setup and actionable errors. Next: downloadable packs with verified checksums, storage controls, and persistent preferences |
+| Import/editing aids, pronunciation dictionary, history actions | Next: file import, dictionary, keyboard shortcuts, searchable history, deletion and reassignment of originals |
+| Batch, dialogue, and SRT | After core take workflow: explicit serialized job queue, cancellation between segments, saved project state and export |
+| PDF/lecture, Compose, and video dubbing | Separate workflow ports. These depend on document/media/transcription/project services not supplied by Vie core |
+| Voice cloning, providers, remote access, updater | Separate product decisions. Reuse Vie enrollment only with clear consent and local file boundaries; do not bring over a network listener by default |
+
+## Release gates
+
+1. Confirm first-launch layout and keyboard behavior in a real GPUI window on Linux, macOS, and Windows.
+2. Generate English and Vietnamese samples from installed local packs, compare sample rate/output against the pinned core examples, and verify clean offline playback and export.
+3. Test missing runtime/models, switching engines, malformed/corrupt history, rejected export, and full disk. Keep successful takes accessible after restart.
+4. Add signed installers only after native dependency, model license and platform packaging review. This repo is not a replacement for the Tauri app until the required parity workflows are accepted.

@@ -1,0 +1,5 @@
+/target/
+/models/
+/third_party/
+*.wav
+.env

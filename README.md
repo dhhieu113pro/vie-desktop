@@ -1,1 +1,46 @@
-# vie-desktop
+# Vie Desktop
+
+Native GPUI port of Voice Studio. The app calls the pinned Vie Rust core in-process, without Tauri, a webview, a loopback server, or a cloud synthesis service.
+
+The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls and local take history. The interface supports Vietnamese and English. See [the migration plan](docs/port-plan.md) for what still needs porting.
+
+## Run from source
+
+Building requires a current stable Rust toolchain, Git access to the private `dhhieu113pro/vie` repo, and the [GPUI Kit platform prerequisites](https://github.com/longbridge/gpui-kit/tree/57db94a3eaa74709237dfb37c61e764759b1906e). The desktop client also needs SoXR and a working audio output device.
+
+- **Linux:** install `build-essential`, `cmake`, `pkg-config`, `libclang-dev`, `libsoxr-dev`, `libasound2-dev`, `libfontconfig-dev`, `libxkbcommon-dev`, `libx11-dev`, `libxcb1-dev`, and `libwayland-dev`. Run in a local desktop session with working graphics and audio.
+- **macOS:** install Xcode command-line tools, CMake, pkg-config and SoXR (`brew install cmake pkg-config libsoxr`).
+- **Windows:** use a Visual Studio Build Tools MSVC environment. Follow the core desktop setup for the matching Windows target and use its `SOXR_INSTALL_DIR`. The Cargo manifest applies the upstream Vie patch for MSVC SoXR discovery.
+
+Use the pinned [Vie integration guide](https://github.com/dhhieu113pro/vie/blob/0a884ae8a577d15b433591735f07c38c6052491c/docs/integrating.md#build-native-runtime-files) to prepare ONNX Runtime and G2P. Use the model setup scripts **in that Vie checkout**, not in this desktop repo. For example, on Linux x64:
+
+```sh
+# In the pinned Vie core checkout
+env_file="$(mktemp)"
+GITHUB_ENV="$env_file" python3 scripts/prepare-desktop.py manylinux_2_28_x86_64
+while IFS= read -r entry; do export "$entry"; done < "$env_file"
+rm "$env_file"
+
+# Pick a new, nonexistent directory. Choose Kokoro in the app for this pack.
+export VIE_MODELS_DIR="$HOME/vie-kokoro-models"
+python3 scripts/fetch-hosted-pack.py kokoro "$VIE_MODELS_DIR"
+
+# Back in vie-desktop, in the same terminal
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run
+```
+
+For Vietnamese Turbo, fetch `vieneu-turbo` instead, select VieNeu Turbo, and set `SEA_G2P_BIN="$VIE_MODELS_DIR/sea_g2p.bin"` if not already set. Supertonic uses the `supertonic-3` pack. For all engines in one directory, use Vie's `scripts/fetch-smoke-models.py` and set `VIE_MODELS_DIR` to that directory. Model and native library files are not bundled.
+
+Completed takes are stored under the OS's local application data directory in `Vie Studio` (override with `VIE_DESKTOP_DATA_DIR`). Take history stores a short script excerpt and playback metadata beside the WAV. Generation and export do not send text or audio to a server.
+
+## Checks
+
+```sh
+cargo fmt --check
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo check --all-targets
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test
+# With the Kokoro pack and runtime set up, write an actual smoke sample.
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run -- --smoke /tmp/vie-smoke.wav
+```
+
+Desktop acceptance: launch, switch interface languages, select an installed model, type or paste a short script, generate, play/pause, export to a new WAV, and reopen Studio to check that the take remains in History. Check missing-model errors and keyboard selection independently. Verify on macOS and Windows before distributing builds.

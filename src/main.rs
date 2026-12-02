@@ -1,0 +1,718 @@
+mod backend;
+mod studio;
+
+use std::{fs::File, path::PathBuf};
+
+use anyhow::{Result, anyhow};
+use gpui_kit::{
+    component::{
+        ActiveTheme, Disableable, StyledExt,
+        button::{Button, ButtonVariants},
+        h_flex,
+        input::{InputEvent, Textarea, TextareaState},
+        v_flex,
+    },
+    *,
+};
+use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
+
+use backend::{Engine, Request};
+use studio::{StudioWorker, Take, TakeStore};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Studio,
+    History,
+    Setup,
+}
+
+struct Playback {
+    sink: Sink,
+    _stream: OutputStream,
+}
+
+impl Playback {
+    fn open(path: PathBuf) -> Result<Self> {
+        let stream = OutputStreamBuilder::open_default_stream()?;
+        let sink = Sink::connect_new(stream.mixer());
+        sink.append(Decoder::try_from(File::open(path)?)?);
+        Ok(Self {
+            sink,
+            _stream: stream,
+        })
+    }
+}
+
+struct Studio {
+    page: Page,
+    english: bool,
+    text: Entity<TextareaState>,
+    engine: Engine,
+    voice: &'static str,
+    language: &'static str,
+    speed: i32,
+    store: Option<TakeStore>,
+    worker: Option<StudioWorker>,
+    takes: Vec<Take>,
+    selected: Option<Take>,
+    playback: Option<Playback>,
+    busy: bool,
+    message: Option<String>,
+    _text_subscription: Subscription,
+}
+
+impl Studio {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let engine = Engine::Turbo;
+        let text = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(10)
+                .placeholder("Nhập hoặc dán văn bản / Type or paste text…")
+        });
+        let _text_subscription =
+            cx.subscribe_in(&text, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+        let (store, mut message) = match TakeStore::open() {
+            Ok(store) => (Some(store), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        let takes = store
+            .as_ref()
+            .map(TakeStore::load)
+            .transpose()
+            .unwrap_or_else(|err| {
+                message = Some(err.to_string());
+                None
+            })
+            .unwrap_or_default();
+        let worker = StudioWorker::start()
+            .map_err(|err| message = Some(err.to_string()))
+            .ok();
+        Self {
+            page: Page::Studio,
+            english: false,
+            text,
+            engine,
+            voice: engine.default_voice(),
+            language: engine.default_language(),
+            speed: 100,
+            store,
+            worker,
+            takes,
+            selected: None,
+            playback: None,
+            busy: false,
+            message,
+            _text_subscription,
+        }
+    }
+
+    fn tr(&self, vi: &'static str, en: &'static str) -> &'static str {
+        if self.english { en } else { vi }
+    }
+
+    fn set_engine(&mut self, engine: Engine, cx: &mut Context<Self>) {
+        if self.engine != engine && !self.busy {
+            self.engine = engine;
+            self.voice = engine.default_voice();
+            self.language = engine.default_language();
+            self.speed = 100;
+            self.message = None;
+            cx.notify();
+        }
+    }
+
+    fn generate(&mut self, cx: &mut Context<Self>) {
+        let value = self.text.read(cx).value();
+        let text = value.trim();
+        if self.busy || text.is_empty() || self.store.is_none() {
+            return;
+        }
+        let request = Request {
+            engine: self.engine,
+            voice: self.voice.into(),
+            language: Some(self.language.into()),
+            speed: self.speed as f32 / 100.0,
+            text: text.to_owned(),
+        };
+        let receiver = self
+            .worker
+            .as_ref()
+            .ok_or_else(|| anyhow!("No synthesis worker"))
+            .and_then(|worker| worker.render(request));
+        let receiver = match receiver {
+            Ok(receiver) => receiver,
+            Err(err) => {
+                self.message = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.busy = true;
+        self.message = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = receiver
+                .await
+                .map_err(|_| anyhow!("The synthesis worker stopped"))
+                .and_then(|result| result);
+            let _ = this.update(cx, |state, cx| {
+                state.busy = false;
+                match outcome {
+                    Ok(take) => {
+                        state.playback = None;
+                        state.selected = Some(take.clone());
+                        state.takes.insert(0, take);
+                        state.message = Some(state.tr("Đã lưu bản thu.", "Take saved.").into());
+                    }
+                    Err(err) => state.message = Some(format!("{err:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select(&mut self, take: Take, cx: &mut Context<Self>) {
+        self.playback = None;
+        self.selected = Some(take);
+        self.message = None;
+        cx.notify();
+    }
+
+    fn play(&mut self, cx: &mut Context<Self>) {
+        if let Some(playback) = self.playback.as_ref().filter(|p| !p.sink.empty()) {
+            if playback.sink.is_paused() {
+                playback.sink.play();
+            } else {
+                playback.sink.pause();
+            }
+            cx.notify();
+            return;
+        }
+        let (Some(store), Some(take)) = (&self.store, &self.selected) else {
+            return;
+        };
+        self.playback = None;
+        match Playback::open(store.wav(take)) {
+            Ok(playback) => {
+                self.playback = Some(playback);
+                self.message = None;
+                self.watch_playback(cx);
+            }
+            Err(err) => self.message = Some(format!("{err:#}")),
+        }
+        cx.notify();
+    }
+
+    fn watch_playback(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
+                let done = this.update(cx, |state, cx| {
+                    let done = state.playback.as_ref().is_none_or(|p| p.sink.empty());
+                    if done {
+                        cx.notify();
+                    }
+                    done
+                });
+                if done.unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn export(&mut self, cx: &mut Context<Self>) {
+        let (Some(store), Some(take)) = (&self.store, &self.selected) else {
+            return;
+        };
+        let source = store.wav(take);
+        let directory = dirs::download_dir().unwrap_or_else(|| store.root().to_owned());
+        let picker = cx.prompt_for_new_path(&directory, Some("vie-take.wav"));
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let Some(path) = picker.await?? else {
+                    return Ok::<_, anyhow::Error>(false);
+                };
+                let path = if path.extension().is_none() {
+                    path.with_extension("wav")
+                } else {
+                    path
+                };
+                if path == source
+                    || path
+                        .canonicalize()
+                        .ok()
+                        .zip(source.canonicalize().ok())
+                        .is_some_and(|(a, b)| a == b)
+                {
+                    return Ok(false);
+                }
+                cx.background_executor()
+                    .spawn(async move {
+                        let parent = path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| std::path::Path::new("."));
+                        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                        std::io::copy(&mut File::open(source)?, &mut tmp)?;
+                        tmp.persist(path).map_err(|err| err.error)?;
+                        Ok::<_, std::io::Error>(())
+                    })
+                    .await?;
+                Ok(true)
+            }
+            .await;
+            let _ = this.update(cx, |state, cx| {
+                match result {
+                    Ok(true) => {
+                        state.message = Some(state.tr("Đã xuất WAV.", "WAV exported.").into())
+                    }
+                    Ok(false) => return,
+                    Err(err) => state.message = Some(format!("{err:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn studio(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let card = cx.theme().background;
+        let text_value = self.text.read(cx).value();
+        let char_count = text_value.chars().count();
+        let empty = text_value.trim().is_empty();
+        let speed_label = format!("{:.2}×", self.speed as f32 / 100.0);
+        let speed_enabled = self.engine.supports_speed() && !self.busy;
+        let mut voices = h_flex().flex_wrap().gap_2();
+        for (index, voice) in self.engine.voices().iter().enumerate() {
+            let id = voice.id;
+            let button = Button::new(("voice", index))
+                .label(voice.label)
+                .disabled(self.busy)
+                .on_click(cx.listener(move |state, _, _, cx| {
+                    state.voice = id;
+                    cx.notify();
+                }));
+            voices = voices.child(if id == self.voice {
+                button.primary()
+            } else {
+                button.outline()
+            });
+        }
+        let mut languages = h_flex().flex_wrap().gap_2();
+        for (index, language) in self.engine.languages().iter().enumerate() {
+            let code = language.code;
+            let button = Button::new(("lang", index))
+                .label(language.label)
+                .disabled(self.busy)
+                .on_click(cx.listener(move |state, _, _, cx| {
+                    state.language = code;
+                    cx.notify();
+                }));
+            languages = languages.child(if code == self.language {
+                button.primary()
+            } else {
+                button.outline()
+            });
+        }
+        v_flex()
+            .gap_5()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_semibold()
+                            .child(self.tr("Tạo giọng nói", "Create speech")),
+                    )
+                    .child(div().text_sm().text_color(muted).child(self.tr(
+                        "Chuyển văn bản thành giọng nói ngay trên máy.",
+                        "Turn text into speech on this computer.",
+                    ))),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .bg(card)
+                    .border_1()
+                    .border_color(border)
+                    .rounded_lg()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().font_semibold().child(self.tr("Văn bản", "Script")))
+                            .child(div().text_xs().text_color(muted).child(format!(
+                                "{} {char_count}",
+                                self.tr("Ký tự:", "Characters:")
+                            ))),
+                    )
+                    .child(Textarea::new(&self.text).h(px(230.))),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .bg(card)
+                    .border_1()
+                    .border_color(border)
+                    .rounded_lg()
+                    .child(div().font_semibold().child(self.tr("Giọng đọc", "Voice")))
+                    .child(voices)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(self.tr("Ngôn ngữ", "Language")),
+                    )
+                    .child(languages)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(self.tr("Tốc độ", "Speed")),
+                            )
+                            .child(
+                                Button::new("slower")
+                                    .outline()
+                                    .label("−")
+                                    .disabled(!speed_enabled || self.speed <= 75)
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.speed = (s.speed - 5).max(75);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().child(speed_label))
+                            .child(
+                                Button::new("faster")
+                                    .outline()
+                                    .label("+")
+                                    .disabled(!speed_enabled || self.speed >= 150)
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.speed = (s.speed + 5).min(150);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                Button::new("generate")
+                    .primary()
+                    .label(if self.busy {
+                        self.tr("Đang tạo…", "Generating…")
+                    } else {
+                        self.tr("Tạo giọng nói", "Generate speech")
+                    })
+                    .disabled(self.busy || empty || self.worker.is_none() || self.store.is_none())
+                    .on_click(cx.listener(|state, _, _, cx| state.generate(cx))),
+            )
+    }
+
+    fn history(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut list = v_flex().gap_3();
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        for (i, take) in self.takes.iter().enumerate() {
+            let entry = take.clone();
+            list = list.child(
+                h_flex()
+                    .p_3()
+                    .gap_4()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_lg()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .flex_1()
+                            .child(div().font_semibold().child(entry.excerpt.clone()))
+                            .child(div().text_sm().text_color(muted).child(format!(
+                                "{} · {} · {:.1} s",
+                                entry.engine, entry.voice, entry.duration
+                            ))),
+                    )
+                    .child(
+                        Button::new(("take", i))
+                            .outline()
+                            .label(self.tr("Chọn", "Select"))
+                            .on_click(cx.listener(move |s, _, _, cx| s.select(entry.clone(), cx))),
+                    ),
+            );
+        }
+        if self.takes.is_empty() {
+            list = list.child(
+                div()
+                    .text_color(muted)
+                    .child(self.tr("Chưa có bản thu.", "No takes yet.")),
+            );
+        }
+        v_flex()
+            .gap_5()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_semibold()
+                    .child(self.tr("Lịch sử", "History")),
+            )
+            .child(list)
+    }
+
+    fn setup(&self, cx: &App) -> impl IntoElement + use<> {
+        let mut info = v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_semibold()
+                    .child(self.tr("Thiết lập", "Setup")),
+            )
+            .child(div().child(self.tr(
+                "Vie sử dụng mô hình và thư viện ONNX Runtime trên máy. Xem README để cài đặt.",
+                "Vie uses local model files and ONNX Runtime. See the README for setup.",
+            )));
+        for (name, example) in [
+            ("VIE_MODELS_DIR", "models/"),
+            (
+                "ORT_DYLIB_PATH",
+                "libonnxruntime.so / .dylib / onnxruntime.dll",
+            ),
+            ("SEA_G2P_LIB", "Turbo only / chỉ cho Turbo"),
+        ] {
+            let value = std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+            info = info.child(
+                v_flex()
+                    .gap_1()
+                    .p_3()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .child(div().font_semibold().child(name))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(value.unwrap_or_else(|| {
+                                format!("{} · {example}", self.tr("Chưa đặt", "Not set"))
+                            })),
+                    ),
+            );
+        }
+        info
+    }
+}
+
+impl Render for Studio {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let background = cx.theme().background;
+        let foreground = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let sidebar = cx.theme().muted;
+        let mut navigation = v_flex().gap_2();
+        for (index, (page, name)) in [
+            (Page::Studio, self.tr("Phòng thu", "Studio")),
+            (Page::History, self.tr("Lịch sử", "History")),
+            (Page::Setup, self.tr("Thiết lập", "Setup")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button = Button::new(("page", index))
+                .label(name)
+                .on_click(cx.listener(move |state, _, _, cx| {
+                    state.page = page;
+                    cx.notify();
+                }));
+            navigation = navigation.child(if self.page == page {
+                button.primary()
+            } else {
+                button.ghost()
+            });
+        }
+        let mut models = v_flex().gap_2().child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(self.tr("BỘ MÁY", "ENGINE")),
+        );
+        for (i, &engine) in Engine::ALL.iter().enumerate() {
+            let button = Button::new(("engine", i))
+                .label(engine.label())
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_engine(engine, cx)));
+            models = models.child(if self.engine == engine {
+                button.primary()
+            } else {
+                button.outline()
+            });
+        }
+        let (play_label, detail) = {
+            let p = self.playback.as_ref();
+            let playing = p.is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
+            let label = if playing {
+                self.tr("Tạm dừng", "Pause")
+            } else {
+                self.tr("Phát", "Play")
+            };
+            let detail = self
+                .selected
+                .as_ref()
+                .map(|take| format!("{} · {:.1} s", take.engine, take.duration))
+                .unwrap_or_else(|| self.tr("Chưa chọn bản thu", "No take selected").into());
+            (label, detail)
+        };
+        let body = match self.page {
+            Page::Studio => self.studio(cx).into_any_element(),
+            Page::History => self.history(cx).into_any_element(),
+            Page::Setup => self.setup(cx).into_any_element(),
+        };
+        let can_play = self.selected.is_some() && self.store.is_some();
+        v_flex()
+            .size_full()
+            .bg(background)
+            .text_color(foreground)
+            .child(
+                h_flex()
+                    .px_5()
+                    .py_3()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().text_lg().font_semibold().child("Vie Studio"))
+                            .child(
+                                div().text_xs().text_color(muted).child(
+                                    self.tr("GIỌNG ĐỌC NGOẠI TUYẾN", "OFFLINE VOICE STUDIO"),
+                                ),
+                            ),
+                    )
+                    .child(
+                        Button::new("toggle-language")
+                            .outline()
+                            .label(if self.english { "VI" } else { "EN" })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.english = !s.english;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .w(px(186.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .gap_6()
+                            .p_4()
+                            .bg(sidebar)
+                            .border_r_1()
+                            .border_color(border)
+                            .child(navigation)
+                            .child(models),
+                    )
+                    .child(
+                        div()
+                            .id("workspace")
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .p_6()
+                            .child(body),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .px_5()
+                    .py_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                Button::new("play")
+                                    .outline()
+                                    .label(play_label)
+                                    .disabled(!can_play)
+                                    .on_click(cx.listener(|s, _, _, cx| s.play(cx))),
+                            )
+                            .child(div().flex_1().text_sm().text_color(muted).child(detail))
+                            .child(
+                                Button::new("export")
+                                    .outline()
+                                    .label(self.tr("Xuất WAV", "Export WAV"))
+                                    .disabled(!can_play)
+                                    .on_click(cx.listener(|s, _, _, cx| s.export(cx))),
+                            ),
+                    )
+                    .children(
+                        self.message
+                            .clone()
+                            .map(|message| div().text_sm().text_color(muted).child(message)),
+                    ),
+            )
+    }
+}
+
+fn main() -> Result<()> {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    match arguments.as_slice() {
+        [flag, output] if flag == "--smoke" => {
+            let take = backend::Backend::from_env()?.synthesize(Request {
+                engine: Engine::Kokoro,
+                voice: "af_heart".into(),
+                language: Some("en-us".into()),
+                speed: 1.0,
+                text: "Hello from Vie Studio.".into(),
+            })?;
+            use std::io::Write as _;
+            let mut file = File::options().write(true).create_new(true).open(output)?;
+            file.write_all(&take.wav)?;
+            println!(
+                "Generated {:.2} s of mono PCM at {} Hz",
+                take.duration_seconds, take.sample_rate
+            );
+            return Ok(());
+        }
+        [] => {}
+        _ => anyhow::bail!("Usage: vie-desktop [--smoke OUTPUT.wav]"),
+    }
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            cx.activate(true);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(980.), px(760.)), cx)),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Studio::new(window, cx))
+            })
+            .expect("Could not open Vie Studio");
+        });
+    Ok(())
+}

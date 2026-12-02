@@ -1,0 +1,727 @@
+//! Local, synchronous synthesis adapter. Own one Backend on a dedicated worker;
+//! never load models or run inference on the GUI thread.
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use hound::{SampleFormat, WavSpec, WavWriter};
+use std::io::Cursor;
+use std::path::PathBuf;
+use vie_core::{OrtEnv, kokoro, supertonic, vieneu};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Turbo,
+    Kokoro,
+    Supertonic,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Voice {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Language {
+    pub code: &'static str,
+    pub label: &'static str,
+}
+
+const TURBO_VOICES: &[Voice] = &[
+    Voice {
+        id: "ngoc_huyen",
+        label: "Ngọc Huyền",
+    },
+    Voice {
+        id: "minh_quan_pro",
+        label: "Hải Đăng",
+    },
+    Voice {
+        id: "mai_anh",
+        label: "Mai Anh",
+    },
+    Voice {
+        id: "ngoc_linh",
+        label: "Ngọc Linh",
+    },
+    Voice {
+        id: "my_duyen",
+        label: "Mỹ Duyên",
+    },
+    Voice {
+        id: "anh_khoi",
+        label: "Thiện Minh",
+    },
+    Voice {
+        id: "doan_trang",
+        label: "Đoan Trang",
+    },
+    Voice {
+        id: "duc_tri",
+        label: "Đức Trí",
+    },
+    Voice {
+        id: "kim_thanh",
+        label: "Kim Thanh",
+    },
+    Voice {
+        id: "manh_dung",
+        label: "Quốc Tuấn",
+    },
+    Voice {
+        id: "minh_duc",
+        label: "Minh Đức",
+    },
+    Voice {
+        id: "minh_triet",
+        label: "Minh Triết",
+    },
+    Voice {
+        id: "ngoc_tran",
+        label: "Ngọc Trân",
+    },
+    Voice {
+        id: "pham_tuyen",
+        label: "Phạm Tuyên",
+    },
+    Voice {
+        id: "quang_son",
+        label: "Quang Sơn",
+    },
+    Voice {
+        id: "quynh_anh",
+        label: "Quỳnh Anh",
+    },
+    Voice {
+        id: "thai_son",
+        label: "Thái Sơn",
+    },
+    Voice {
+        id: "thanh_binh",
+        label: "Thanh Bình",
+    },
+    Voice {
+        id: "thien_tam_duc",
+        label: "Thiền Tâm Đức",
+    },
+    Voice {
+        id: "thuc_doan",
+        label: "Thục Đoan",
+    },
+    Voice {
+        id: "thuy_dung",
+        label: "Thùy Dung",
+    },
+    Voice {
+        id: "truc_ly",
+        label: "Trúc Ly",
+    },
+    Voice {
+        id: "xuan_vinh",
+        label: "Xuân Vĩnh",
+    },
+    Voice {
+        id: "adam",
+        label: "Adam",
+    },
+    Voice {
+        id: "adam_bua",
+        label: "Adam bựa",
+    },
+];
+
+const KOKORO_VOICES: &[Voice] = &[
+    Voice {
+        id: "af_heart",
+        label: "Heart · US",
+    },
+    Voice {
+        id: "af_alloy",
+        label: "Alloy · US",
+    },
+    Voice {
+        id: "af_aoede",
+        label: "Aoede · US",
+    },
+    Voice {
+        id: "af_bella",
+        label: "Bella · US",
+    },
+    Voice {
+        id: "af_jessica",
+        label: "Jessica · US",
+    },
+    Voice {
+        id: "af_kore",
+        label: "Kore · US",
+    },
+    Voice {
+        id: "af_nicole",
+        label: "Nicole · US",
+    },
+    Voice {
+        id: "af_nova",
+        label: "Nova · US",
+    },
+    Voice {
+        id: "af_river",
+        label: "River · US",
+    },
+    Voice {
+        id: "af_sarah",
+        label: "Sarah · US",
+    },
+    Voice {
+        id: "af_sky",
+        label: "Sky · US",
+    },
+    Voice {
+        id: "am_adam",
+        label: "Adam · US",
+    },
+    Voice {
+        id: "am_echo",
+        label: "Echo · US",
+    },
+    Voice {
+        id: "am_eric",
+        label: "Eric · US",
+    },
+    Voice {
+        id: "am_fenrir",
+        label: "Fenrir · US",
+    },
+    Voice {
+        id: "am_liam",
+        label: "Liam · US",
+    },
+    Voice {
+        id: "am_michael",
+        label: "Michael · US",
+    },
+    Voice {
+        id: "am_onyx",
+        label: "Onyx · US",
+    },
+    Voice {
+        id: "am_puck",
+        label: "Puck · US",
+    },
+    Voice {
+        id: "am_santa",
+        label: "Santa · US",
+    },
+    Voice {
+        id: "bf_alice",
+        label: "Alice · UK",
+    },
+    Voice {
+        id: "bf_emma",
+        label: "Emma · UK",
+    },
+    Voice {
+        id: "bf_isabella",
+        label: "Isabella · UK",
+    },
+    Voice {
+        id: "bf_lily",
+        label: "Lily · UK",
+    },
+    Voice {
+        id: "bm_daniel",
+        label: "Daniel · UK",
+    },
+    Voice {
+        id: "bm_fable",
+        label: "Fable · UK",
+    },
+    Voice {
+        id: "bm_george",
+        label: "George · UK",
+    },
+    Voice {
+        id: "bm_lewis",
+        label: "Lewis · UK",
+    },
+    Voice {
+        id: "ef_dora",
+        label: "Dora · ES",
+    },
+    Voice {
+        id: "em_alex",
+        label: "Alex · ES",
+    },
+    Voice {
+        id: "em_santa",
+        label: "Santa · ES",
+    },
+];
+
+const SUPERTONIC_VOICES: &[Voice] = &[
+    Voice {
+        id: "F1",
+        label: "F1",
+    },
+    Voice {
+        id: "F2",
+        label: "F2",
+    },
+    Voice {
+        id: "F3",
+        label: "F3",
+    },
+    Voice {
+        id: "F4",
+        label: "F4",
+    },
+    Voice {
+        id: "F5",
+        label: "F5",
+    },
+    Voice {
+        id: "M1",
+        label: "M1",
+    },
+    Voice {
+        id: "M2",
+        label: "M2",
+    },
+    Voice {
+        id: "M3",
+        label: "M3",
+    },
+    Voice {
+        id: "M4",
+        label: "M4",
+    },
+    Voice {
+        id: "M5",
+        label: "M5",
+    },
+];
+
+const TURBO_LANGUAGES: &[Language] = &[Language {
+    code: "vi",
+    label: "Tiếng Việt",
+}];
+
+const KOKORO_LANGUAGES: &[Language] = &[
+    Language {
+        code: "auto",
+        label: "Auto",
+    },
+    Language {
+        code: "en-us",
+        label: "English (US)",
+    },
+    Language {
+        code: "en-gb",
+        label: "English (UK)",
+    },
+    Language {
+        code: "es",
+        label: "Español",
+    },
+];
+
+const SUPERTONIC_LANGUAGES: &[Language] = &[
+    Language {
+        code: "auto",
+        label: "Auto",
+    },
+    Language {
+        code: "vi",
+        label: "Tiếng Việt",
+    },
+    Language {
+        code: "en",
+        label: "English",
+    },
+    Language {
+        code: "ja",
+        label: "日本語",
+    },
+    Language {
+        code: "ko",
+        label: "한국어",
+    },
+    Language {
+        code: "fr",
+        label: "Français",
+    },
+    Language {
+        code: "de",
+        label: "Deutsch",
+    },
+    Language {
+        code: "es",
+        label: "Español",
+    },
+    Language {
+        code: "pt",
+        label: "Português",
+    },
+    Language {
+        code: "it",
+        label: "Italiano",
+    },
+    Language {
+        code: "ru",
+        label: "Русский",
+    },
+    Language {
+        code: "id",
+        label: "Bahasa Indonesia",
+    },
+    Language {
+        code: "hi",
+        label: "हिन्दी",
+    },
+    Language {
+        code: "ar",
+        label: "العربية",
+    },
+    Language {
+        code: "tr",
+        label: "Türkçe",
+    },
+    Language {
+        code: "nl",
+        label: "Nederlands",
+    },
+    Language {
+        code: "pl",
+        label: "Polski",
+    },
+    Language {
+        code: "uk",
+        label: "Українська",
+    },
+    Language {
+        code: "sv",
+        label: "Svenska",
+    },
+    Language {
+        code: "da",
+        label: "Dansk",
+    },
+    Language {
+        code: "fi",
+        label: "Suomi",
+    },
+    Language {
+        code: "el",
+        label: "Ελληνικά",
+    },
+    Language {
+        code: "cs",
+        label: "Čeština",
+    },
+    Language {
+        code: "sk",
+        label: "Slovenčina",
+    },
+    Language {
+        code: "hu",
+        label: "Magyar",
+    },
+    Language {
+        code: "ro",
+        label: "Română",
+    },
+    Language {
+        code: "bg",
+        label: "Български",
+    },
+    Language {
+        code: "hr",
+        label: "Hrvatski",
+    },
+    Language {
+        code: "sl",
+        label: "Slovenščina",
+    },
+    Language {
+        code: "et",
+        label: "Eesti",
+    },
+    Language {
+        code: "lv",
+        label: "Latviešu",
+    },
+    Language {
+        code: "lt",
+        label: "Lietuvių",
+    },
+];
+
+impl Engine {
+    pub const ALL: [Self; 3] = [Self::Turbo, Self::Kokoro, Self::Supertonic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Turbo => "VieNeu Turbo",
+            Self::Kokoro => "Kokoro",
+            Self::Supertonic => "Supertonic 3",
+        }
+    }
+
+    pub fn voices(self) -> &'static [Voice] {
+        match self {
+            Self::Turbo => TURBO_VOICES,
+            Self::Kokoro => KOKORO_VOICES,
+            Self::Supertonic => SUPERTONIC_VOICES,
+        }
+    }
+
+    pub fn languages(self) -> &'static [Language] {
+        match self {
+            Self::Turbo => TURBO_LANGUAGES,
+            Self::Kokoro => KOKORO_LANGUAGES,
+            Self::Supertonic => SUPERTONIC_LANGUAGES,
+        }
+    }
+
+    pub fn default_voice(self) -> &'static str {
+        self.voices()[0].id
+    }
+
+    pub fn default_language(self) -> &'static str {
+        self.languages()[0].code
+    }
+
+    pub fn supports_speed(self) -> bool {
+        self != Self::Turbo
+    }
+
+    fn required_model_file(self) -> &'static str {
+        match self {
+            Self::Turbo => "vieneu_turbo/config.json",
+            Self::Kokoro => "kokoro/onnx/model.onnx",
+            Self::Supertonic => "supertonic/onnx/tts.json",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub engine: Engine,
+    pub voice: String,
+    pub language: Option<String>,
+    pub speed: f32,
+    pub text: String,
+}
+
+impl Request {
+    pub fn validate(&self) -> Result<()> {
+        if self.text.trim().is_empty() {
+            bail!("Enter some text to generate audio.");
+        }
+        if !self
+            .engine
+            .voices()
+            .iter()
+            .any(|voice| voice.id == self.voice)
+        {
+            bail!("Choose a preset voice for {}.", self.engine.label());
+        }
+        if let Some(language) = self.language.as_deref() {
+            if !self
+                .engine
+                .languages()
+                .iter()
+                .any(|option| option.code == language)
+            {
+                bail!("Choose a language supported by {}.", self.engine.label());
+            }
+        }
+        if !self.speed.is_finite() || !(0.5..=2.0).contains(&self.speed) {
+            bail!("Speech speed must be between 0.5× and 2×.");
+        }
+        if !self.engine.supports_speed() && (self.speed - 1.0).abs() > f32::EPSILON {
+            bail!("VieNeu Turbo supports 1× synthesis speed.");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Artifact {
+    pub wav: Vec<u8>,
+    pub duration_seconds: f64,
+    pub sample_rate: u32,
+}
+
+enum LoadedEngine {
+    Turbo(Box<vieneu::engine::Engine>),
+    Kokoro(Box<kokoro::KokoroEngine>),
+    Supertonic(Box<supertonic::SupertonicEngine>),
+}
+
+impl LoadedEngine {
+    fn kind(&self) -> Engine {
+        match self {
+            Self::Turbo(_) => Engine::Turbo,
+            Self::Kokoro(_) => Engine::Kokoro,
+            Self::Supertonic(_) => Engine::Supertonic,
+        }
+    }
+}
+
+pub struct Backend {
+    models_root: PathBuf,
+    // Cache only the currently selected model to cap process memory usage.
+    loaded: Option<LoadedEngine>,
+}
+
+impl Backend {
+    pub fn from_env() -> Result<Self> {
+        let models_root = match std::env::var_os("VIE_MODELS_DIR") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => std::env::current_dir()
+                .context("Find the app's working directory")?
+                .join("models"),
+        };
+        Ok(Self {
+            models_root,
+            loaded: None,
+        })
+    }
+
+    pub fn synthesize(&mut self, request: Request) -> Result<Artifact> {
+        request.validate()?;
+        if self.loaded.as_ref().map(LoadedEngine::kind) != Some(request.engine) {
+            self.loaded = None;
+            let model_file = self.models_root.join(request.engine.required_model_file());
+            if !model_file.is_file() {
+                bail!(
+                    "{} model files were not found at {}. Set VIE_MODELS_DIR to your installed Vie models directory.",
+                    request.engine.label(),
+                    model_file.display()
+                );
+            }
+            let ort = OrtEnv::from_env().map_err(anyhow::Error::msg).context(
+                "Initialize ONNX Runtime (set ORT_DYLIB_PATH to a compatible shared library before launching Vie)",
+            )?;
+            let loaded = match request.engine {
+                Engine::Turbo => vieneu::engine::Engine::load_with_ort(&self.models_root, ort)
+                    .map(|engine| LoadedEngine::Turbo(Box::new(engine))),
+                Engine::Kokoro => {
+                    kokoro::KokoroEngine::load(&self.models_root.join("kokoro"), &ort)
+                        .map(|engine| LoadedEngine::Kokoro(Box::new(engine)))
+                }
+                Engine::Supertonic => {
+                    supertonic::SupertonicEngine::load(&self.models_root.join("supertonic"), &ort)
+                        .map(|engine| LoadedEngine::Supertonic(Box::new(engine)))
+                }
+            }
+            .map_err(anyhow::Error::msg)
+            .with_context(|| {
+                format!(
+                    "Load {} from {}",
+                    request.engine.label(),
+                    self.models_root.display()
+                )
+            })?;
+            self.loaded = Some(loaded);
+        }
+
+        let language = request.language.as_deref().filter(|code| *code != "auto");
+        let text = request.text.trim();
+        let voice = request.voice.as_str();
+        let (pcm, sample_rate) = match self.loaded.as_mut() {
+            Some(LoadedEngine::Turbo(engine)) => {
+                let (pcm, _frames) = engine
+                    .synthesize(text, voice, &self.models_root)
+                    .map_err(anyhow::Error::msg)?;
+                (pcm, vieneu::engine::EngineKind::Turbo.sample_rate())
+            }
+            Some(LoadedEngine::Kokoro(engine)) => (
+                engine
+                    .synthesize(text, Some(voice), language, request.speed)
+                    .map_err(anyhow::Error::msg)?,
+                engine.sample_rate(),
+            ),
+            Some(LoadedEngine::Supertonic(engine)) => (
+                engine
+                    .synthesize(text, Some(voice), language, request.speed, 20_251_021)
+                    .map_err(anyhow::Error::msg)?,
+                engine.sample_rate(),
+            ),
+            None => return Err(anyhow!("No synthesis engine loaded.")),
+        };
+        encode_wav(&pcm, sample_rate)
+    }
+}
+
+fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Artifact> {
+    if samples.is_empty() || sample_rate == 0 {
+        bail!("The engine returned no usable audio.");
+    }
+    let mut bytes = Cursor::new(Vec::new());
+    {
+        let mut writer = WavWriter::new(
+            &mut bytes,
+            WavSpec {
+                channels: 1,
+                sample_rate,
+                bits_per_sample: 16,
+                sample_format: SampleFormat::Int,
+            },
+        )?;
+        for sample in samples {
+            let sample = if sample.is_finite() { *sample } else { 0.0 };
+            let value = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round();
+            writer.write_sample(value as i16)?;
+        }
+        writer.finalize()?;
+    }
+    Ok(Artifact {
+        wav: bytes.into_inner(),
+        duration_seconds: samples.len() as f64 / f64::from(sample_rate),
+        sample_rate,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hound::WavReader;
+
+    #[test]
+    fn exported_audio_is_mono_pcm_with_the_model_rate() {
+        let artifact = encode_wav(&[-2.0, 0.5, f32::NAN, 2.0], 4).unwrap();
+        assert_eq!(artifact.duration_seconds, 1.0);
+        assert_eq!(artifact.sample_rate, 4);
+        let mut reader = WavReader::new(Cursor::new(artifact.wav)).unwrap();
+        assert_eq!(reader.spec().channels, 1);
+        assert_eq!(reader.spec().bits_per_sample, 16);
+        assert_eq!(reader.spec().sample_rate, 4);
+        assert_eq!(
+            reader
+                .samples::<i16>()
+                .map(|sample| sample.unwrap())
+                .collect::<Vec<_>>(),
+            [-32767, 16384, 0, 32767]
+        );
+    }
+
+    #[test]
+    fn validates_engine_capabilities_and_rejects_non_preset_voice_paths() {
+        let mut request = Request {
+            engine: Engine::Turbo,
+            voice: Engine::Turbo.default_voice().to_owned(),
+            language: Some("vi".to_owned()),
+            speed: 1.0,
+            text: "Xin chào".to_owned(),
+        };
+        assert!(request.validate().is_ok());
+        request.voice = "../custom-voice".to_owned();
+        assert!(request.validate().is_err());
+        request.voice = Engine::Turbo.default_voice().to_owned();
+        request.speed = 1.5;
+        assert!(request.validate().is_err());
+        request.speed = 1.0;
+        request.language = Some("en".to_owned());
+        assert!(request.validate().is_err());
+    }
+}
