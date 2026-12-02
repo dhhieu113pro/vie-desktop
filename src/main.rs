@@ -36,6 +36,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, StyledExt,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         h_flex,
         input::{InputEvent, InputState, Textarea, TextareaState},
         v_flex,
@@ -100,7 +101,9 @@ struct Studio {
     dialogue_gap: u32,
     dialogue_progress: Option<(Arc<dialogue::Progress>, usize)>,
     batch_cancel: Option<Arc<AtomicBool>>,
-    batch_takes: Vec<(String, Take)>,
+    batch_takes: Vec<batch::ResultItem>,
+    batch_snapshot: Option<batch::Snapshot>,
+    batch_captions: bool,
     batch_total: usize,
     engine: Engine,
     voice: &'static str,
@@ -214,6 +217,8 @@ impl Studio {
             dialogue_progress: None,
             batch_cancel: None,
             batch_takes: Vec::new(),
+            batch_snapshot: None,
+            batch_captions: false,
             batch_total: 0,
             engine: prefs.engine,
             voice: prefs.voice(),
@@ -268,16 +273,41 @@ impl Studio {
         }
     }
 
-    fn import_text(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let original = self.text.read(cx).value();
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(self.tr("Mở văn bản TXT", "Open TXT script").into()),
+    fn import_text(&mut self, batch: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let target = if batch {
+            self.batch_text.clone()
+        } else {
+            self.text.clone()
+        };
+        let original = target.read(cx).value();
+        let confirm = (batch && !original.trim().is_empty()).then(|| {
+            window.prompt(
+                PromptLevel::Info,
+                self.tr(
+                    "Thay văn bản hàng loạt hiện tại?",
+                    "Replace the current batch script?",
+                ),
+                None,
+                &[self.tr("Hủy", "Cancel"), self.tr("Mở TXT", "Open TXT")],
+                cx,
+            )
         });
+        let prompt = self.tr("Mở văn bản TXT", "Open TXT script");
         cx.spawn_in(window, async move |this, cx| {
+            if let Some(confirm) = confirm
+                && confirm.await != Ok(1)
+            {
+                return;
+            }
             let result = async {
+                let picker = this.update_in(cx, |_, _, cx| {
+                    cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some(prompt.into()),
+                    })
+                })?;
                 let Some(path) = picker.await??.and_then(|paths| paths.into_iter().next()) else {
                     return Ok::<_, anyhow::Error>(None);
                 };
@@ -290,10 +320,8 @@ impl Studio {
             .await;
             let _ = this.update_in(cx, |state, window, cx| {
                 match result {
-                    Ok(Some(text)) if state.text.read(cx).value() == original => {
-                        state
-                            .text
-                            .update(cx, |input, cx| input.set_value(text, window, cx));
+                    Ok(Some(text)) if target.read(cx).value() == original => {
+                        target.update(cx, |input, cx| input.set_value(text, window, cx));
                         state.message = None;
                     }
                     Ok(Some(_)) => {
@@ -370,6 +398,17 @@ impl Studio {
         .detach();
     }
 
+    fn batch_snapshot(&self, cx: &App) -> batch::Snapshot {
+        batch::Snapshot {
+            text: self.batch_text.read(cx).value().into(),
+            engine: self.engine,
+            voice: self.voice,
+            language: self.language,
+            speed: self.speed,
+            captions: self.batch_captions,
+        }
+    }
+
     fn run_batch(&mut self, cx: &mut Context<Self>) {
         let Some(worker) = self.worker.clone() else {
             return;
@@ -377,34 +416,55 @@ impl Studio {
         if self.busy || self.store.is_none() {
             return;
         }
-        let script = batch::parse(&self.batch_text.read(cx).value());
+        let snapshot = self.batch_snapshot(cx);
+        let script = batch::parse(&snapshot.text);
         if script.items.is_empty() || script.items.len() > 100 {
             return;
         }
-        let engine = self.engine;
-        let voice = self.voice.to_owned();
-        let language = self.language.to_owned();
-        let speed = self.speed as f32 / 100.0;
+        let (engine, voice, language, speed, captions) = (
+            snapshot.engine,
+            snapshot.voice,
+            snapshot.language,
+            snapshot.speed as f32 / 100.0,
+            snapshot.captions,
+        );
         self.batch_total = script.items.len();
-        self.batch_takes.clear();
+        if self.batch_snapshot.as_ref() != Some(&snapshot) {
+            self.batch_takes.clear();
+            self.batch_snapshot = Some(snapshot);
+        }
+        let completed: std::collections::HashSet<_> =
+            self.batch_takes.iter().map(|item| item.index).collect();
+        if completed.len() == self.batch_total {
+            return;
+        }
         self.busy = true;
         self.message = None;
         let cancel = Arc::new(AtomicBool::new(false));
         self.batch_cancel = Some(cancel.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let mut error = None;
-            for item in script.items {
+            let mut error_count = 0;
+            let mut last_error = None;
+            for (index, item) in script.items.into_iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let outcome = match worker.render(Request {
+                if completed.contains(&index) {
+                    continue;
+                }
+                let request = Request {
                     engine,
-                    voice: voice.clone(),
-                    language: Some(language.clone()),
+                    voice: voice.into(),
+                    language: Some(language.into()),
                     speed,
                     text: item.text,
-                }) {
+                };
+                let outcome = match if captions {
+                    worker.captioned(request)
+                } else {
+                    worker.render(request)
+                } {
                     Ok(receiver) => receiver
                         .await
                         .map_err(|_| anyhow!("The synthesis worker stopped"))
@@ -415,7 +475,12 @@ impl Studio {
                     Ok(take) => {
                         if this
                             .update(cx, |state, cx| {
-                                state.batch_takes.push((item.label, take.clone()));
+                                state.batch_takes.push(batch::ResultItem {
+                                    index,
+                                    label: item.label,
+                                    take: take.clone(),
+                                });
+                                state.batch_takes.sort_unstable_by_key(|item| item.index);
                                 state.takes.insert(0, take);
                                 cx.notify();
                             })
@@ -425,26 +490,29 @@ impl Studio {
                         }
                     }
                     Err(cause) => {
-                        error = Some(format!("{}: {cause:#}", item.label));
-                        break;
+                        error_count += 1;
+                        last_error = Some(format!("{}: {cause:#}", item.label));
                     }
                 }
             }
             let _ = this.update(cx, |state, cx| {
                 state.busy = false;
                 state.batch_cancel = None;
-                state.message = Some(error.unwrap_or_else(|| {
-                    if cancel.load(Ordering::Relaxed) {
-                        state
-                            .tr(
-                                "Đã dừng. Các bản đã tạo được giữ lại.",
-                                "Stopped. Completed takes were kept.",
-                            )
-                            .into()
-                    } else {
-                        state.tr("Đã tạo xong.", "Batch complete.").into()
-                    }
-                }));
+                state.message = Some(if let Some(error) = last_error {
+                    format!(
+                        "{}: {error_count}. {error}",
+                        state.tr("Đoạn lỗi", "Failed items")
+                    )
+                } else if cancel.load(Ordering::Relaxed) {
+                    state
+                        .tr(
+                            "Đã dừng. Các bản đã tạo được giữ lại.",
+                            "Stopped. Completed takes were kept.",
+                        )
+                        .into()
+                } else {
+                    state.tr("Đã tạo xong.", "Batch complete.").into()
+                });
                 cx.notify();
             });
         })
@@ -461,7 +529,15 @@ impl Studio {
         let files: Vec<_> = self
             .batch_takes
             .iter()
-            .map(|(label, take)| (label.clone(), store.wav(take)))
+            .map(|item| batch::ExportItem {
+                index: item.index,
+                label: item.label.clone(),
+                wav: store.wav(&item.take),
+                srt: item
+                    .take
+                    .has_subtitles
+                    .then(|| store.subtitle_file(&item.take)),
+            })
             .collect();
         let directory = dirs::download_dir().unwrap_or_else(|| store.root().to_owned());
         let picker = cx.prompt_for_new_path(&directory, Some("vie-batch.zip"));
@@ -475,14 +551,24 @@ impl Studio {
                 } else {
                     path
                 };
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                {
+                    anyhow::bail!("Choose a .zip filename.");
+                }
                 let canonical = path.canonicalize().ok();
-                if files.iter().any(|(_, source)| {
-                    source == &path
-                        || canonical
-                            .as_ref()
-                            .zip(source.canonicalize().ok().as_ref())
-                            .is_some_and(|(a, b)| a == b)
-                }) {
+                if files
+                    .iter()
+                    .flat_map(|item| std::iter::once(&item.wav).chain(item.srt.iter()))
+                    .any(|source| {
+                        source == &path
+                            || canonical
+                                .as_ref()
+                                .zip(source.canonicalize().ok().as_ref())
+                                .is_some_and(|(a, b)| a == b)
+                    })
+                {
                     anyhow::bail!("Choose a different path from the source WAV files.");
                 }
                 cx.background_executor()
@@ -507,20 +593,38 @@ impl Studio {
 
     fn batch_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
-        let parsed = batch::parse(&self.batch_text.read(cx).value());
+        let value = self.batch_text.read(cx).value();
+        let parsed = batch::parse(&value);
         let count = parsed.items.len();
+        let same = self.batch_snapshot.as_ref().is_some_and(|p| {
+            p.text == value.as_str()
+                && p.engine == self.engine
+                && p.voice == self.voice
+                && p.language == self.language
+                && p.speed == self.speed
+                && p.captions == self.batch_captions
+        });
+        let completed = same && self.batch_total > 0 && self.batch_takes.len() == self.batch_total;
+        let resumable = same && !self.batch_takes.is_empty() && !completed;
         let mut content = v_flex().gap_4()
             .child(div().text_2xl().font_semibold().child(self.tr("Tạo hàng loạt", "Batch Studio")))
             .child(div().text_sm().text_color(muted).child(self.tr(
                 "Dùng [P1], [P2] ở đầu dòng để tách bản thu. Dùng giọng đã chọn ở Phòng thu.",
                 "Put [P1], [P2] at the start of a line to split takes. Uses the voice selected in Studio.")))
+            .child(h_flex().gap_3().flex_wrap()
+                .child(Button::new("batch-import").outline().label(self.tr("Mở TXT…", "Open TXT…"))
+                    .disabled(self.busy).on_click(cx.listener(|s, _, window, cx| s.import_text(true, window, cx))))
+                .child(Checkbox::new("batch-captions").label(self.tr("Kèm phụ đề SRT", "Include SRT captions"))
+                    .checked(self.batch_captions).disabled(self.busy)
+                    .on_change(cx.listener(|s, enabled, _, cx| { s.batch_captions = *enabled; cx.notify(); }))))
             .child(Textarea::new(&self.batch_text).h(px(225.)))
             .child(div().text_sm().text_color(muted).child(format!(
                 "{}: {count} / 100 · {}: {}", self.tr("Đoạn", "Items"),
                 self.tr("Bỏ qua mốc trống", "Empty markers"), parsed.empty_markers)))
             .child(h_flex().gap_3()
-                .child(Button::new("run-batch").primary().label(self.tr("Tạo hàng loạt", "Generate batch"))
-                    .disabled(count == 0 || count > 100 || self.busy || self.worker.is_none() || self.store.is_none())
+                .child(Button::new("run-batch").primary()
+                    .label(if resumable { self.tr("Tiếp tục / thử lại", "Resume / retry") } else { self.tr("Tạo hàng loạt", "Generate batch") })
+                    .disabled(count == 0 || count > 100 || completed || self.busy || self.worker.is_none() || self.store.is_none())
                     .on_click(cx.listener(|s, _, _, cx| s.run_batch(cx))))
                 .child(Button::new("cancel-batch").outline().label(self.tr("Dừng sau đoạn này", "Stop after this item"))
                     .disabled(self.batch_cancel.as_ref().is_none_or(|c| c.load(Ordering::Relaxed)))
@@ -530,16 +634,26 @@ impl Studio {
                     })))
                 .child(Button::new("export-batch").outline().label(self.tr("Xuất ZIP", "Export ZIP"))
                     .disabled(self.batch_takes.is_empty() || self.batch_cancel.is_some())
-                    .on_click(cx.listener(|s, _, _, cx| s.export_batch(cx)))));
+                    .on_click(cx.listener(|s, _, _, cx| s.export_batch(cx))))
+                .child(Button::new("reset-batch").ghost().label(self.tr("Xóa kết quả khỏi danh sách", "Clear result list"))
+                    .disabled(self.busy || self.batch_snapshot.is_none())
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.batch_snapshot = None; s.batch_takes.clear(); s.batch_total = 0; s.message = None; cx.notify();
+                    }))));
         if self.batch_total > 0 {
             content = content.child(div().text_sm().child(format!(
                 "{}: {} / {}",
-                self.tr("Đã lưu", "Saved"),
+                if same {
+                    self.tr("Đã lưu", "Saved")
+                } else {
+                    self.tr("Lần chạy trước", "Previous run")
+                },
                 self.batch_takes.len(),
                 self.batch_total
             )));
         }
-        for (index, (label, take)) in self.batch_takes.iter().enumerate() {
+        for item in &self.batch_takes {
+            let (index, label, take) = (item.index, &item.label, &item.take);
             let selected = take.clone();
             content = content.child(
                 h_flex()
@@ -754,9 +868,9 @@ impl Studio {
                                 Button::new("import-text")
                                     .outline()
                                     .label(self.tr("Thay bằng TXT…", "Replace with TXT…"))
-                                    .on_click(
-                                        cx.listener(|s, _, window, cx| s.import_text(window, cx)),
-                                    ),
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        s.import_text(false, window, cx)
+                                    })),
                             )
                             .child(div().text_xs().text_color(muted).child(format!(
                                 "{} {char_count}",

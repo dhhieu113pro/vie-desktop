@@ -202,7 +202,7 @@ impl Studio {
                 state.message = Some(match result {
                     Ok(()) => {
                         state.takes.retain(|take| take.id != id);
-                        state.batch_takes.retain(|(_, take)| take.id != id);
+                        state.batch_takes.retain(|item| item.take.id != id);
                         state.tr("Đã xóa bản thu.", "Take deleted.").into()
                     }
                     Err(error) => format!("{error:#}"),

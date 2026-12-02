@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::{Artifact, Backend, Request},
-    compose, dialogue, dictionary, subtitles,
+    batch, compose, dialogue, dictionary, subtitles,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -177,6 +177,7 @@ fn valid_id(id: &str) -> bool {
 
 enum Operation {
     Single,
+    Captioned,
     Dialogue(dialogue::Job, SourceKind),
     Subtitles(subtitles::Job, String),
 }
@@ -277,6 +278,24 @@ impl StudioWorker {
                                     None,
                                 )
                             }
+                            Operation::Captioned => {
+                                let cues = batch::caption_cues(&job.request.text)?;
+                                let (audio, srt) = subtitles::render(
+                                    subtitles::Job {
+                                        cues,
+                                        progress: Default::default(),
+                                    },
+                                    &job.request,
+                                    &mut say,
+                                )?;
+                                store.save(
+                                    &job.request,
+                                    audio,
+                                    SourceKind::Text,
+                                    &job.request.text,
+                                    Some(&srt),
+                                )
+                            }
                             Operation::Dialogue(dialogue, source) => {
                                 let audio = dialogue::render(dialogue, &mut say)?;
                                 store.save(&job.request, audio, source, &job.request.text, None)
@@ -302,6 +321,10 @@ impl StudioWorker {
 
     pub fn render(&self, request: Request) -> Result<oneshot::Receiver<Result<Take>>> {
         self.submit(request, Operation::Single)
+    }
+
+    pub fn captioned(&self, request: Request) -> Result<oneshot::Receiver<Result<Take>>> {
+        self.submit(request, Operation::Captioned)
     }
 
     pub fn dialogue(
