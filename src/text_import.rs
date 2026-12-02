@@ -5,12 +5,16 @@ use anyhow::{Context as _, Result, bail};
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 pub fn read(path: &Path) -> Result<String> {
+    read_ext(path, "txt")
+}
+
+pub fn read_ext(path: &Path, extension: &str) -> Result<String> {
     if !path
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
     {
-        bail!("Select a .txt file.");
+        bail!("Select a .{extension} file.");
     }
     let mut bytes = Vec::new();
     File::open(path)?

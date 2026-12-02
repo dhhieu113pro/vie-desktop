@@ -1,0 +1,311 @@
+use std::{
+    fmt::Write as _,
+    io::Cursor,
+    sync::{Arc, atomic::Ordering},
+};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use hound::{SampleFormat, WavReader, WavWriter};
+
+use crate::{
+    backend::{Artifact, Request},
+    dialogue::Progress,
+};
+
+pub const MAX_CUES: usize = 300;
+const MAX_MS: u64 = 30 * 60 * 1000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+pub fn parse(text: &str) -> Result<Vec<Cue>> {
+    let mut result = Vec::new();
+    let mut block = Vec::new();
+    let normalized = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    for line in normalized.lines().chain(std::iter::once("")) {
+        if !line.trim().is_empty() {
+            block.push(line.trim());
+            continue;
+        }
+        if block.is_empty() {
+            continue;
+        }
+        let index = result.len() + 1;
+        let cue = parse_block(&block).with_context(|| format!("Subtitle cue {index}"))?;
+        if result
+            .last()
+            .is_some_and(|prev: &Cue| prev.start_ms > cue.start_ms)
+        {
+            bail!("Subtitle cue {index} starts before the previous cue.");
+        }
+        if index > MAX_CUES {
+            bail!("Split this script into {MAX_CUES} cues or fewer.");
+        }
+        result.push(cue);
+        block.clear();
+    }
+    Ok(result)
+}
+
+fn parse_block(lines: &[&str]) -> Result<Cue> {
+    let index = usize::from(lines[0].bytes().all(|b| b.is_ascii_digit()));
+    let (start, end) = lines
+        .get(index)
+        .and_then(|s| s.split_once("-->"))
+        .context("Expected an SRT time range (00:00:00,000 --> 00:00:01,000).")?;
+    let start_ms = time_ms(start.trim())?;
+    let end_ms = time_ms(end.split_whitespace().next().unwrap_or_default())?;
+    if start_ms >= end_ms || end_ms > MAX_MS {
+        bail!("Cue needs a positive duration within the first 30 minutes.");
+    }
+    let text = lines[index + 1..].join("\n");
+    if text.trim().is_empty() {
+        bail!("Cue has no text.");
+    }
+    Ok(Cue {
+        start_ms,
+        end_ms,
+        text,
+    })
+}
+
+fn time_ms(value: &str) -> Result<u64> {
+    let invalid = || anyhow!("Invalid timecode '{value}'.");
+    let (main, millis) = value.split_once([',', '.']).ok_or_else(invalid)?;
+    let parts: Vec<_> = main.split(':').collect();
+    let [hours, minutes, seconds] = parts.as_slice() else {
+        return Err(invalid());
+    };
+    if hours.len() != 2
+        || minutes.len() != 2
+        || seconds.len() != 2
+        || millis.len() != 3
+        || ![hours, minutes, seconds, &millis]
+            .iter()
+            .all(|v| v.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(invalid());
+    }
+    let (h, m, s, ms): (u64, u64, u64, u64) = (
+        hours.parse()?,
+        minutes.parse()?,
+        seconds.parse()?,
+        millis.parse()?,
+    );
+    if m >= 60 || s >= 60 {
+        return Err(invalid());
+    }
+    Ok(((h * 60 + m) * 60 + s) * 1000 + ms)
+}
+
+fn stamp(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
+pub struct Job {
+    pub cues: Vec<Cue>,
+    pub progress: Arc<Progress>,
+}
+
+pub fn render(
+    job: Job,
+    settings: &Request,
+    mut synthesize: impl FnMut(Request) -> Result<Artifact>,
+) -> Result<(Artifact, String)> {
+    let mut output = Cursor::new(Vec::new());
+    let mut output_ref = Some(&mut output);
+    let mut writer = None;
+    let mut rate = 0;
+    let mut position = 0_u64;
+    let mut last_end = 0;
+    let mut transcript = String::new();
+    for (index, cue) in job.cues.into_iter().enumerate() {
+        if job.progress.cancelled.load(Ordering::Relaxed) {
+            bail!("Subtitles stopped. No incomplete take was saved.");
+        }
+        let mut spoken = cue.text.clone();
+        for tag in [
+            "<i>", "</i>", "<b>", "</b>", "<u>", "</u>", "<I>", "</I>", "<B>", "</B>", "<U>",
+            "</U>",
+        ] {
+            spoken = spoken.replace(tag, "");
+        }
+        let request = Request {
+            text: spoken,
+            engine: settings.engine,
+            voice: settings.voice.clone(),
+            language: settings.language.clone(),
+            speed: settings.speed,
+        };
+        let audio = synthesize(request).with_context(|| format!("Subtitle cue {}", index + 1))?;
+        if job.progress.cancelled.load(Ordering::Relaxed) {
+            bail!("Subtitles stopped. No incomplete take was saved.");
+        }
+        let wav = WavReader::new(Cursor::new(audio.wav))?;
+        let spec = wav.spec();
+        if spec.channels != 1
+            || spec.bits_per_sample != 16
+            || spec.sample_format != SampleFormat::Int
+            || spec.sample_rate == 0
+            || spec.sample_rate > 192_000
+            || wav.duration() == 0
+        {
+            bail!("Subtitle synthesis returned an invalid audio format.");
+        }
+        if writer.is_none() {
+            writer = Some(WavWriter::new(
+                output_ref.take().expect("allocate one WAV"),
+                spec,
+            )?);
+            rate = u64::from(spec.sample_rate);
+        } else if rate != u64::from(spec.sample_rate) {
+            bail!("Subtitle clips have different sample rates.");
+        }
+        // Keep each original start if possible. A longer prior clip delays the
+        // next turn rather than clipping words, changing speed, or overlapping.
+        let start = (cue.start_ms * rate).div_ceil(1000).max(position);
+        let end = start + u64::from(wav.duration());
+        if end > MAX_MS * rate / 1000 {
+            bail!("Rendered subtitles exceed 30 minutes.");
+        }
+        let dst = writer.as_mut().expect("WAV initialized");
+        for _ in position..start {
+            dst.write_sample(0_i16)?;
+        }
+        for sample in wav.into_samples::<i16>() {
+            dst.write_sample(sample?)?;
+        }
+        let start_ms = (start * 1000).div_ceil(rate);
+        let end_ms = (end * 1000).div_ceil(rate).max(start_ms + 1);
+        writeln!(
+            transcript,
+            "{}\n{} --> {}\n{}\n",
+            index + 1,
+            stamp(start_ms),
+            stamp(end_ms),
+            cue.text
+        )?;
+        position = end;
+        last_end = last_end.max(cue.end_ms);
+        job.progress.complete.store(index + 1, Ordering::Relaxed);
+    }
+    if job.progress.cancelled.load(Ordering::Relaxed) {
+        bail!("Subtitles stopped. No incomplete take was saved.");
+    }
+    let mut completed = writer.take().context("No subtitle audio.")?;
+    drop(writer);
+    let final_position = position.max(last_end * rate / 1000);
+    for _ in position..final_position {
+        completed.write_sample(0_i16)?;
+    }
+    completed.finalize()?;
+    Ok((
+        Artifact {
+            wav: output.into_inner(),
+            duration_seconds: final_position as f64 / rate as f64,
+            sample_rate: rate as u32,
+        },
+        transcript,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Engine;
+    use hound::WavSpec;
+
+    #[test]
+    fn parses_srt_bom_crlf_and_multiline_but_rejects_bad_timecodes_and_order() {
+        let text = "\u{feff}1\r\n00:00:00,250 --> 00:00:01,000 X1:10\r\nXin chào\r\nVie.\r\n\r\n00:00:01.000 --> 00:00:02.000\r\nNext";
+        let cues = parse(text).unwrap();
+        assert_eq!(
+            cues[0],
+            Cue {
+                start_ms: 250,
+                end_ms: 1000,
+                text: "Xin chào\nVie.".into()
+            }
+        );
+        assert_eq!(cues[1].start_ms, 1000);
+        assert!(parse("00:70:00,000 --> 00:71:00,000\nInvalid").is_err());
+        assert!(parse("00:00:01,000 --> 00:00:00,999\nInvalid").is_err());
+        assert!(parse("00:00:01,000 --> 00:00:02,000\nFirst\n\n00:00:00,000 --> 00:00:01,000\nOut of order").is_err());
+    }
+
+    fn audio(samples: &[i16]) -> Result<Artifact> {
+        let mut bytes = Cursor::new(Vec::new());
+        let mut wav = WavWriter::new(
+            &mut bytes,
+            WavSpec {
+                channels: 1,
+                sample_rate: 1000,
+                bits_per_sample: 16,
+                sample_format: SampleFormat::Int,
+            },
+        )?;
+        for &sample in samples {
+            wav.write_sample(sample)?;
+        }
+        wav.finalize()?;
+        Ok(Artifact {
+            wav: bytes.into_inner(),
+            sample_rate: 1000,
+            duration_seconds: samples.len() as f64 / 1000.,
+        })
+    }
+
+    #[test]
+    fn uses_actual_audio_timing_and_moves_overlapping_turns_without_truncation() {
+        let cues = parse(
+            "00:00:00,002 --> 00:00:00,004\n<i>One</i>\n\n00:00:00,003 --> 00:00:00,007\nTwo",
+        )
+        .unwrap();
+        let p = Arc::new(Progress::default());
+        let request = Request {
+            engine: Engine::Kokoro,
+            voice: "af_heart".into(),
+            language: None,
+            speed: 1.,
+            text: "".into(),
+        };
+        let (result, srt) = render(
+            Job {
+                cues,
+                progress: p.clone(),
+            },
+            &request,
+            |r| {
+                if r.text == "One" {
+                    audio(&[1, 2, 3])
+                } else {
+                    assert_eq!(r.text, "Two");
+                    audio(&[4])
+                }
+            },
+        )
+        .unwrap();
+        let samples = WavReader::new(Cursor::new(result.wav))
+            .unwrap()
+            .into_samples::<i16>()
+            .collect::<hound::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(samples, [0, 0, 1, 2, 3, 4, 0]);
+        assert!(srt.contains("00:00:00,002 --> 00:00:00,005"));
+        assert!(srt.contains("00:00:00,005 --> 00:00:00,006"));
+        assert_eq!(p.complete.load(Ordering::Relaxed), 2);
+    }
+}

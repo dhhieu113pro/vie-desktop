@@ -4,6 +4,8 @@ mod dialogue;
 mod dialogue_view;
 mod preferences;
 mod studio;
+mod subtitles;
+mod subtitles_view;
 mod text_import;
 
 use std::{
@@ -37,6 +39,7 @@ enum Page {
     Studio,
     Batch,
     Dialogue,
+    Subtitles,
     History,
     Setup,
 }
@@ -64,6 +67,8 @@ struct Studio {
     text: Entity<TextareaState>,
     batch_text: Entity<TextareaState>,
     dialogue_text: Entity<TextareaState>,
+    subtitle_text: Entity<TextareaState>,
+    subtitle_progress: Option<(Arc<dialogue::Progress>, usize)>,
     dialogue_voices: std::collections::HashMap<String, &'static str>,
     dialogue_picker: Option<String>,
     dialogue_gap: u32,
@@ -82,7 +87,7 @@ struct Studio {
     playback: Option<Playback>,
     busy: bool,
     message: Option<String>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl Studio {
@@ -102,7 +107,12 @@ impl Studio {
                 .rows(10)
                 .placeholder("[Linh]: Xin chào!\n[Nam]: Chào Linh.")
         });
-        let _subscriptions = [&text, &batch_text, &dialogue_text].map(|input| {
+        let subtitle_text = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(10)
+                .placeholder("1\n00:00:00,000 --> 00:00:02,000\nXin chào.")
+        });
+        let _subscriptions = [&text, &batch_text, &dialogue_text, &subtitle_text].map(|input| {
             cx.subscribe_in(input, window, |_, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -135,6 +145,8 @@ impl Studio {
             text,
             batch_text,
             dialogue_text,
+            subtitle_text,
+            subtitle_progress: None,
             dialogue_voices: std::collections::HashMap::new(),
             dialogue_picker: None,
             dialogue_gap: 300,
@@ -530,20 +542,29 @@ impl Studio {
         .detach();
     }
 
-    fn export(&mut self, cx: &mut Context<Self>) {
+    fn export(&mut self, subtitle: bool, cx: &mut Context<Self>) {
         let (Some(store), Some(take)) = (&self.store, &self.selected) else {
             return;
         };
-        let source = store.wav(take);
+        let source = if subtitle {
+            store.subtitle_file(take)
+        } else {
+            store.wav(take)
+        };
+        let (name, extension) = if subtitle {
+            ("vie-take.srt", "srt")
+        } else {
+            ("vie-take.wav", "wav")
+        };
         let directory = dirs::download_dir().unwrap_or_else(|| store.root().to_owned());
-        let picker = cx.prompt_for_new_path(&directory, Some("vie-take.wav"));
+        let picker = cx.prompt_for_new_path(&directory, Some(name));
         cx.spawn(async move |this, cx| {
             let result = async {
                 let Some(path) = picker.await?? else {
                     return Ok::<_, anyhow::Error>(false);
                 };
                 let path = if path.extension().is_none() {
-                    path.with_extension("wav")
+                    path.with_extension(extension)
                 } else {
                     path
                 };
@@ -574,7 +595,11 @@ impl Studio {
             let _ = this.update(cx, |state, cx| {
                 match result {
                     Ok(true) => {
-                        state.message = Some(state.tr("Đã xuất WAV.", "WAV exported.").into())
+                        state.message = Some(if subtitle {
+                            state.tr("Đã xuất SRT.", "SRT exported.").into()
+                        } else {
+                            state.tr("Đã xuất WAV.", "WAV exported.").into()
+                        })
                     }
                     Ok(false) => return,
                     Err(err) => state.message = Some(format!("{err:#}")),
@@ -829,6 +854,7 @@ impl Render for Studio {
             (Page::Studio, self.tr("Phòng thu", "Studio")),
             (Page::Batch, self.tr("Hàng loạt", "Batch")),
             (Page::Dialogue, self.tr("Hội thoại", "Dialogue")),
+            (Page::Subtitles, self.tr("Phụ đề", "Subtitles")),
             (Page::History, self.tr("Lịch sử", "History")),
             (Page::Setup, self.tr("Thiết lập", "Setup")),
         ]
@@ -883,6 +909,7 @@ impl Render for Studio {
             Page::Studio => self.studio(cx).into_any_element(),
             Page::Batch => self.batch_page(cx).into_any_element(),
             Page::Dialogue => self.dialogue_page(cx).into_any_element(),
+            Page::Subtitles => self.subtitle_page(cx).into_any_element(),
             Page::History => self.history(cx).into_any_element(),
             Page::Setup => self.setup(cx).into_any_element(),
         };
@@ -906,6 +933,12 @@ impl Render for Studio {
             None
         };
         let can_play = self.selected.is_some() && self.store.is_some();
+        let export_subtitle = self.selected.as_ref().filter(|t| t.has_subtitles).map(|_| {
+            Button::new("export-srt")
+                .outline()
+                .label(self.tr("Xuất SRT", "Export SRT"))
+                .on_click(cx.listener(|s, _, _, cx| s.export(true, cx)))
+        });
         v_flex()
             .size_full()
             .bg(background)
@@ -990,8 +1023,9 @@ impl Render for Studio {
                                     .outline()
                                     .label(self.tr("Xuất WAV", "Export WAV"))
                                     .disabled(!can_play)
-                                    .on_click(cx.listener(|s, _, _, cx| s.export(cx))),
+                                    .on_click(cx.listener(|s, _, _, cx| s.export(false, cx))),
                             )
+                            .children(export_subtitle)
                             .children(generate),
                     )
                     .children(

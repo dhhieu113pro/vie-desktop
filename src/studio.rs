@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::{Artifact, Backend, Request},
-    dialogue,
+    dialogue, subtitles,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -22,6 +22,8 @@ pub struct Take {
     pub engine: String,
     pub voice: String,
     pub duration: f64,
+    #[serde(default)]
+    pub has_subtitles: bool,
 }
 
 pub struct TakeStore {
@@ -50,6 +52,10 @@ impl TakeStore {
         self.path(&take.id, "wav")
     }
 
+    pub fn subtitle_file(&self, take: &Take) -> PathBuf {
+        self.path(&take.id, "srt")
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -74,6 +80,15 @@ impl TakeStore {
     }
 
     pub fn save(&self, request: &Request, artifact: Artifact) -> Result<Take> {
+        self.save_with_subtitles(request, artifact, None)
+    }
+
+    fn save_with_subtitles(
+        &self,
+        request: &Request,
+        artifact: Artifact,
+        srt: Option<&str>,
+    ) -> Result<Take> {
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let take = Take {
             id: format!("{timestamp:020}-{}", std::process::id()),
@@ -88,6 +103,7 @@ impl TakeStore {
             engine: request.engine.label().into(),
             voice: request.voice.clone(),
             duration: artifact.duration_seconds,
+            has_subtitles: srt.is_some(),
         };
         let audio = self.wav(&take);
         let metadata = self.path(&take.id, "json");
@@ -98,6 +114,13 @@ impl TakeStore {
         let save = (|| -> Result<()> {
             wav.write_all(&artifact.wav)?;
             drop(wav);
+            if let Some(srt) = srt {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(self.subtitle_file(&take))?
+                    .write_all(srt.as_bytes())?;
+            }
             let pending = self.path(&take.id, "pending");
             let mut json = OpenOptions::new()
                 .write(true)
@@ -110,6 +133,9 @@ impl TakeStore {
         })();
         if let Err(error) = save {
             let _ = fs::remove_file(audio);
+            if srt.is_some() {
+                let _ = fs::remove_file(self.subtitle_file(&take));
+            }
             let _ = fs::remove_file(self.path(&take.id, "pending"));
             return Err(error).context("Could not save the generated take");
         }
@@ -130,6 +156,7 @@ fn valid_id(id: &str) -> bool {
 enum Operation {
     Single,
     Dialogue(dialogue::Job),
+    Subtitles(subtitles::Job),
 }
 
 struct Job {
@@ -160,6 +187,13 @@ impl StudioWorker {
                             Operation::Dialogue(dialogue) => {
                                 dialogue::render(dialogue, |turn| backend.synthesize(turn))?
                             }
+                            Operation::Subtitles(subtitles) => {
+                                let (audio, srt) =
+                                    subtitles::render(subtitles, &job.request, |turn| {
+                                        backend.synthesize(turn)
+                                    })?;
+                                return store.save_with_subtitles(&job.request, audio, Some(&srt));
+                            }
                         };
                         store.save(&job.request, audio)
                     })();
@@ -179,6 +213,14 @@ impl StudioWorker {
         job: dialogue::Job,
     ) -> Result<oneshot::Receiver<Result<Take>>> {
         self.submit(request, Operation::Dialogue(job))
+    }
+
+    pub fn subtitles(
+        &self,
+        request: Request,
+        job: subtitles::Job,
+    ) -> Result<oneshot::Receiver<Result<Take>>> {
+        self.submit(request, Operation::Subtitles(job))
     }
 
     fn submit(
