@@ -55,7 +55,7 @@ impl Studio {
                                 Button::new(("delete", i))
                                     .outline()
                                     .label(self.tr("Xóa", "Delete"))
-                                    .disabled(self.deleting)
+                                    .disabled(self.deleting || self.video_export.is_some())
                                     .on_click(cx.listener(move |s, _, window, cx| {
                                         s.delete_take(delete.clone(), window, cx)
                                     })),
@@ -149,7 +149,7 @@ impl Studio {
         let Some(store) = self.store.clone() else {
             return;
         };
-        if self.deleting {
+        if self.deleting || self.video_export.is_some() {
             return;
         }
         self.deleting = true;

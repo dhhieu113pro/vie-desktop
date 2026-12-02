@@ -2,7 +2,7 @@
 
 Native GPUI port of Voice Studio. The app calls the pinned Vie Rust core in-process, without Tauri, a webview, a loopback server, or a cloud synthesis service.
 
-The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls, TXT import, saved preferences, and local take history. Batch Studio accepts the old `[P1]` script markers and exports ordered WAVs as a ZIP. Dialogue Studio accepts `[Speaker]:` scripts, assigns voices per speaker, and joins turns into one WAV with adjustable pauses. Subtitle dubbing accepts SRT and WebVTT, retains timing where possible, and saves the generated WAV and adjusted SRT. The pronunciation dictionary accepts the old CSV format and applies saved rules to local synthesis. Documents imports text PDFs, DOCX, and UTF-8 TXT locally, with page or section navigation and speech. Scanned PDFs need OCR beforehand; convert legacy Word .doc to .docx first. Lecture Studio supports local slide drafts, simple document outlines, editable titles and narration, portable project JSON, HTML slides, and narration WAV. Lecture does not use AI outline providers or render lecture video yet. Compose supports ordered scenes, title cards and optional local JPG/PNG/WebP stills, local narration, and landscape or portrait MP4 export. The interface supports Vietnamese and English. See [the migration plan](docs/port-plan.md) for what still needs porting.
+The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls, TXT import, saved preferences, and local take history. Batch Studio accepts the old `[P1]` script markers and exports ordered WAVs as a ZIP. Dialogue Studio accepts `[Speaker]:` scripts, assigns voices per speaker, and joins turns into one WAV with adjustable pauses. Subtitle dubbing accepts SRT and WebVTT, retains timing where possible, and saves the generated WAV and adjusted SRT. The selected subtitle take can also replace the audio of a local MP4 or MOV and export a new MP4 with selectable adjusted captions. The pronunciation dictionary accepts the old CSV format and applies saved rules to local synthesis. Documents imports text PDFs, DOCX, and UTF-8 TXT locally, with page or section navigation and speech. Scanned PDFs need OCR beforehand; convert legacy Word .doc to .docx first. Lecture Studio supports local slide drafts, simple document outlines, editable titles and narration, portable project JSON, HTML slides, and narration WAV. Lecture does not use AI outline providers or render lecture video yet. Compose supports ordered scenes, title cards and optional local JPG/PNG/WebP stills, local narration, and landscape or portrait MP4 export. The interface supports Vietnamese and English. See [the migration plan](docs/port-plan.md) for what still needs porting.
 
 ## Run from source
 
@@ -35,6 +35,8 @@ Completed takes are stored under the OS's local application data directory in `V
 
 For **Compose → Export MP4**, install FFmpeg on PATH with libx264, AAC, and drawtext with a working default font (typically via fontconfig). No FFmpeg executable is bundled. Silent scenes last two seconds; narrated scenes extend to fit the speech. Saving a local Compose draft records image paths, not copies, so keep the source images available. Legacy Compose templates, AI providers, and project import are not part of this local workflow.
 
+For **Subtitles → Video dubbing**, generate a take from SRT/WebVTT (or select an existing subtitle take in History), then choose your source MP4/MOV and a new MP4 filename. Install FFmpeg and ffprobe on PATH. The export replaces the original audio, retains the source picture through the end, and holds the last frame if the narration runs longer. Audio/video and adjusted captions are fully local. Files over 4 GiB or 30 minutes, direct URL imports, transcription, and translation are not supported by this workflow.
+
 ## Checks
 
 ```sh
@@ -43,6 +45,7 @@ CARGO_NET_GIT_FETCH_WITH_CLI=true cargo check --all-targets
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test
 # Optional MP4 end-to-end test with FFmpeg and ffprobe on PATH.
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test makes_two_ordered_scenes_and_an_audio_stream -- --ignored
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test replaces_audio_and_muxes_adjusted_captions_without_truncating_speech -- --ignored
 # With the Kokoro pack and runtime set up, write an actual smoke sample.
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run -- --smoke /tmp/vie-smoke.wav
 ```

@@ -44,7 +44,7 @@ impl Studio {
                 p.complete.load(Ordering::Relaxed)
             )));
         }
-        view
+        view.child(self.video_export_controls(cx))
     }
 
     fn import_srt(&mut self, window: &Window, cx: &mut Context<Self>) {

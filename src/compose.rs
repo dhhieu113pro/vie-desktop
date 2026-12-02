@@ -1,14 +1,15 @@
-use crate::backend::{Artifact, Request};
+use crate::{
+    backend::{Artifact, Request},
+    media::{self, LOCAL},
+};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::Write as _,
     fs::{self, File},
-    io::{self, Cursor, Read, Seek, SeekFrom},
+    io::{self, Cursor, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    time::{Duration, Instant},
 };
 
 pub const MAX_SCENES: usize = 40;
@@ -18,7 +19,6 @@ const FPS: u32 = 25;
 const SAMPLE_RATE: u32 = 24_000;
 const SAMPLES_PER_FRAME: u32 = SAMPLE_RATE / FPS;
 const MAX_FRAMES: u32 = FPS * 600;
-const LOCAL: &[&str] = &["-protocol_whitelist", "file,pipe"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,12 +103,12 @@ pub struct Progress {
 
 impl Progress {
     pub(super) fn check(&self) -> Result<()> {
-        ensure!(
-            !self.cancelled.load(Ordering::Relaxed),
-            "Video export cancelled."
-        );
-        Ok(())
+        media::check(&self.cancelled)
     }
+}
+
+fn ffmpeg(dir: &Path, args: &[&str], progress: &Progress) -> Result<()> {
+    media::ffmpeg(dir, args, &progress.cancelled)
 }
 
 pub fn image_kind(path: &Path) -> Result<&'static str> {
@@ -141,54 +141,6 @@ fn stage_image(image: &Path, staged: &Path) -> Result<&'static str> {
         "Scene images must be between 1 byte and 32 MiB."
     );
     Ok(kind)
-}
-
-pub(super) fn ffmpeg(dir: &Path, args: &[&str], progress: &Progress) -> Result<()> {
-    progress.check()?;
-    let log = tempfile::tempfile_in(dir)?;
-    let mut child = Command::new("ffmpeg")
-        .current_dir(dir)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log.try_clone()?))
-        .spawn()
-        .context("Could not start FFmpeg. Install it and make it available on PATH.")?;
-    let start = Instant::now();
-    let status = loop {
-        if let Err(error) = progress.check().and_then(|()| {
-            ensure!(
-                start.elapsed() < Duration::from_secs(600),
-                "FFmpeg timed out."
-            );
-            Ok(())
-        }) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(60)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error).context("Waiting for FFmpeg");
-            }
-        }
-    };
-    if !status.success() {
-        let mut log = log;
-        log.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        log.take(2_048).read_to_end(&mut bytes)?;
-        bail!(
-            "FFmpeg failed ({status}): {}",
-            String::from_utf8_lossy(&bytes).trim()
-        );
-    }
-    Ok(())
 }
 
 fn append_voice(
@@ -411,34 +363,13 @@ pub fn render(
         "finished.mp4",
     ]);
     ffmpeg(dir, &args, progress)?;
-    publish_file(&dir.join("finished.mp4"), output, progress)
-}
-
-pub(super) fn publish_file(source: &Path, destination: &Path, progress: &Progress) -> Result<()> {
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    let mut source = File::open(source)?;
-    let mut buffer = vec![0; 256 * 1024];
-    loop {
-        use std::io::Write;
-        progress.check()?;
-        let n = source.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        staged.write_all(&buffer[..n])?;
-    }
-    progress.check()?;
-    staged.persist(destination)?;
-    Ok(())
+    media::publish_file(&dir.join("finished.mp4"), output, &progress.cancelled, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn only_own_scene_schema_and_bounded_titles_are_saved() {
@@ -664,7 +595,7 @@ mod tests {
         fs::write(&b, "existing").unwrap();
         let progress = Progress::default();
         progress.cancelled.store(true, Ordering::Relaxed);
-        assert!(publish_file(&a, &b, &progress).is_err());
+        assert!(media::publish_file(&a, &b, &progress.cancelled, true).is_err());
         assert_eq!(fs::read_to_string(b).unwrap(), "existing");
     }
 }

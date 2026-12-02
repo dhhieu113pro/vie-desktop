@@ -8,9 +8,12 @@ mod dictionary;
 mod dictionary_view;
 mod documents;
 mod documents_view;
+mod dubbing;
+mod dubbing_view;
 mod history_view;
 mod lecture;
 mod lecture_view;
+mod media;
 mod models;
 mod models_view;
 mod preferences;
@@ -91,6 +94,7 @@ struct Studio {
     dictionary_text: Entity<TextareaState>,
     dictionary_saving: bool,
     subtitle_progress: Option<(Arc<dialogue::Progress>, usize)>,
+    video_export: Option<Arc<AtomicBool>>,
     dialogue_voices: std::collections::HashMap<String, &'static str>,
     dialogue_picker: Option<String>,
     dialogue_gap: u32,
@@ -203,6 +207,7 @@ impl Studio {
             dictionary_text,
             dictionary_saving: false,
             subtitle_progress: None,
+            video_export: None,
             dialogue_voices: std::collections::HashMap::new(),
             dialogue_picker: None,
             dialogue_gap: 300,
