@@ -1,0 +1,215 @@
+use super::*;
+use gpui_kit::component::input::Input;
+
+impl Studio {
+    pub(super) fn history(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut list = v_flex().gap_3();
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let query = self.history_query.read(cx).value().trim().to_lowercase();
+        let mut count = 0;
+        for (i, take) in self.takes.iter().enumerate() {
+            if !query.is_empty()
+                && ![&take.excerpt, &take.voice, &take.engine]
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+            count += 1;
+            let (entry, restore, delete) = (take.clone(), take.clone(), take.clone());
+            list = list.child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_lg()
+                    .child(div().font_semibold().child(entry.excerpt.clone()))
+                    .child(div().text_sm().text_color(muted).child(format!(
+                        "{} · {} · {:.1} s",
+                        entry.engine, entry.voice, entry.duration
+                    )))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new(("take", i))
+                                    .outline()
+                                    .label(self.tr("Chọn", "Select"))
+                                    .on_click(
+                                        cx.listener(move |s, _, _, cx| s.select(entry.clone(), cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("restore", i))
+                                    .outline()
+                                    .label(self.tr("Khôi phục văn bản", "Restore script"))
+                                    .disabled(take.source.is_none())
+                                    .on_click(cx.listener(move |s, _, window, cx| {
+                                        s.restore_script(restore.clone(), window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("delete", i))
+                                    .outline()
+                                    .label(self.tr("Xóa", "Delete"))
+                                    .disabled(self.deleting)
+                                    .on_click(cx.listener(move |s, _, window, cx| {
+                                        s.delete_take(delete.clone(), window, cx)
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        if count == 0 {
+            let hint = if self.takes.is_empty() {
+                self.tr("Chưa có bản thu.", "No takes yet.")
+            } else {
+                self.tr("Không tìm thấy bản thu.", "No matching takes.")
+            };
+            list = list.child(div().text_color(muted).child(hint));
+        }
+        v_flex()
+            .gap_4()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_semibold()
+                    .child(self.tr("Lịch sử", "History")),
+            )
+            .child(Input::new(&self.history_query))
+            .child(list)
+    }
+
+    fn restore_script(&mut self, take: Take, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(store), Some(kind)) = (self.store.as_ref(), take.source) else {
+            return;
+        };
+        let path = store.original_path(&take);
+        let target = match kind {
+            SourceKind::Text => self.text.clone(),
+            SourceKind::Dialogue => self.dialogue_text.clone(),
+            SourceKind::Subtitles => self.subtitle_text.clone(),
+        };
+        let initial = target.read(cx).value();
+        let confirm = (!initial.trim().is_empty()).then(|| {
+            window.prompt(
+                PromptLevel::Info,
+                self.tr(
+                    "Thay bản nháp hiện tại bằng văn bản đã lưu?",
+                    "Replace the current draft with the saved script?",
+                ),
+                None,
+                &[self.tr("Thay thế", "Replace"), self.tr("Hủy", "Cancel")],
+                cx,
+            )
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(confirm) = confirm
+                && confirm.await != Ok(0)
+            {
+                return;
+            }
+            let text = cx
+                .background_executor()
+                .spawn(async move { std::fs::read_to_string(path) })
+                .await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                match text {
+                    Ok(text) if target.read(cx).value() == initial => {
+                        target.update(cx, |input, cx| input.set_value(text, window, cx));
+                        state.page = match kind {
+                            SourceKind::Text => Page::Studio,
+                            SourceKind::Dialogue => Page::Dialogue,
+                            SourceKind::Subtitles => Page::Subtitles,
+                        };
+                        state.message = None;
+                    }
+                    Ok(_) => {
+                        state.message = Some(
+                            state
+                                .tr(
+                                    "Bản nháp đã thay đổi; không ghi đè.",
+                                    "The draft changed; it was not replaced.",
+                                )
+                                .into(),
+                        )
+                    }
+                    Err(error) => state.message = Some(format!("{error}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_take(&mut self, take: Take, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        if self.deleting {
+            return;
+        }
+        self.deleting = true;
+        cx.notify();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            self.tr(
+                "Xóa vĩnh viễn bản thu này?",
+                "Permanently delete this take?",
+            ),
+            Some(self.tr(
+                "Tệp đã xuất không bị xóa.",
+                "Exported copies are not deleted.",
+            )),
+            &[
+                self.tr("Hủy", "Cancel"),
+                self.tr("Xóa bản thu", "Delete take"),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(1) {
+                let _ = this.update(cx, |state, cx| {
+                    state.deleting = false;
+                    cx.notify();
+                });
+                return;
+            }
+            let id = take.id.clone();
+            let alive = this.update(cx, |state, cx| {
+                if state
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.id == id)
+                {
+                    state.playback = None;
+                    state.selected = None;
+                }
+                cx.notify();
+            });
+            if alive.is_err() {
+                return;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.remove(&take) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.deleting = false;
+                state.message = Some(match result {
+                    Ok(()) => {
+                        state.takes.retain(|take| take.id != id);
+                        state.batch_takes.retain(|(_, take)| take.id != id);
+                        state.tr("Đã xóa bản thu.", "Take deleted.").into()
+                    }
+                    Err(error) => format!("{error:#}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}

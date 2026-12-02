@@ -31,7 +31,7 @@ CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run
 
 For Vietnamese Turbo, fetch `vieneu-turbo` instead, select VieNeu Turbo, and set `SEA_G2P_BIN="$VIE_MODELS_DIR/sea_g2p.bin"` if not already set. Supertonic uses the `supertonic-3` pack. For all engines in one directory, use Vie's `scripts/fetch-smoke-models.py` and set `VIE_MODELS_DIR` to that directory. Model and native library files are not bundled.
 
-Completed takes are stored under the OS's local application data directory in `Vie Studio` (override with `VIE_DESKTOP_DATA_DIR`). Take history stores a short script excerpt and playback metadata beside the WAV. Generation and export do not send text or audio to a server.
+Completed takes are stored under the OS's local application data directory in `Vie Studio` (override with `VIE_DESKTOP_DATA_DIR`). Take history stores the original script for new takes so it can be restored, along with a short excerpt and playback metadata. Scripts and audio stay in your app-data folder. History can search takes and delete the selected app-owned files without removing exported copies. Generation and export do not send text or audio to a server.
 
 ## Checks
 

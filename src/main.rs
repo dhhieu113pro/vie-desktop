@@ -4,6 +4,7 @@ mod dialogue;
 mod dialogue_view;
 mod dictionary;
 mod dictionary_view;
+mod history_view;
 mod preferences;
 mod studio;
 mod subtitles;
@@ -25,7 +26,7 @@ use gpui_kit::{
         ActiveTheme, Disableable, StyledExt,
         button::{Button, ButtonVariants},
         h_flex,
-        input::{InputEvent, Textarea, TextareaState},
+        input::{InputEvent, InputState, Textarea, TextareaState},
         v_flex,
     },
     *,
@@ -34,7 +35,7 @@ use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
 
 use backend::{Engine, Request};
 use preferences::Preferences;
-use studio::{StudioWorker, Take, TakeStore};
+use studio::{SourceKind, StudioWorker, Take, TakeStore};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -88,11 +89,13 @@ struct Studio {
     store: Option<TakeStore>,
     worker: Option<StudioWorker>,
     takes: Vec<Take>,
+    history_query: Entity<InputState>,
+    deleting: bool,
     selected: Option<Take>,
     playback: Option<Playback>,
     busy: bool,
     message: Option<String>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Studio {
@@ -117,13 +120,23 @@ impl Studio {
                 .rows(10)
                 .placeholder("1\n00:00:00,000 --> 00:00:02,000\nXin chào.")
         });
-        let _subscriptions = [&text, &batch_text, &dialogue_text, &subtitle_text].map(|input| {
-            cx.subscribe_in(input, window, |_, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
+        let mut _subscriptions = [&text, &batch_text, &dialogue_text, &subtitle_text]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe_in(input, window, |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
             })
-        });
+            .collect::<Vec<_>>();
+        let history_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Tìm bản thu / Search takes…"));
+        _subscriptions.push(cx.subscribe_in(
+            &history_query,
+            window,
+            |_, _, _: &InputEvent, _, cx| cx.notify(),
+        ));
         let (store, mut message) = match TakeStore::open() {
             Ok(store) => (Some(store), None),
             Err(err) => (None, Some(err.to_string())),
@@ -179,6 +192,8 @@ impl Studio {
             store,
             worker,
             takes,
+            history_query,
+            deleting: false,
             selected: None,
             playback: None,
             busy: false,
@@ -765,55 +780,6 @@ impl Studio {
                             ),
                     ),
             )
-    }
-
-    fn history(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut list = v_flex().gap_3();
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        for (i, take) in self.takes.iter().enumerate() {
-            let entry = take.clone();
-            list = list.child(
-                h_flex()
-                    .p_3()
-                    .gap_4()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_lg()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .flex_1()
-                            .child(div().font_semibold().child(entry.excerpt.clone()))
-                            .child(div().text_sm().text_color(muted).child(format!(
-                                "{} · {} · {:.1} s",
-                                entry.engine, entry.voice, entry.duration
-                            ))),
-                    )
-                    .child(
-                        Button::new(("take", i))
-                            .outline()
-                            .label(self.tr("Chọn", "Select"))
-                            .on_click(cx.listener(move |s, _, _, cx| s.select(entry.clone(), cx))),
-                    ),
-            );
-        }
-        if self.takes.is_empty() {
-            list = list.child(
-                div()
-                    .text_color(muted)
-                    .child(self.tr("Chưa có bản thu.", "No takes yet.")),
-            );
-        }
-        v_flex()
-            .gap_5()
-            .child(
-                div()
-                    .text_2xl()
-                    .font_semibold()
-                    .child(self.tr("Lịch sử", "History")),
-            )
-            .child(list)
     }
 
     fn setup(&self, cx: &App) -> impl IntoElement + use<> {

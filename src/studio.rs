@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write as _,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -15,6 +15,14 @@ use crate::{
     dialogue, dictionary, subtitles,
 };
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    Text,
+    Dialogue,
+    Subtitles,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Take {
     pub id: String,
@@ -24,8 +32,11 @@ pub struct Take {
     pub duration: f64,
     #[serde(default)]
     pub has_subtitles: bool,
+    #[serde(default)]
+    pub source: Option<SourceKind>,
 }
 
+#[derive(Clone)]
 pub struct TakeStore {
     root: PathBuf,
 }
@@ -79,14 +90,30 @@ impl TakeStore {
         Ok(takes)
     }
 
-    pub fn save(&self, request: &Request, artifact: Artifact) -> Result<Take> {
-        self.save_with_subtitles(request, artifact, None)
+    pub fn original_path(&self, take: &Take) -> PathBuf {
+        self.path(&take.id, "script")
     }
 
-    fn save_with_subtitles(
+    pub fn remove(&self, take: &Take) -> Result<()> {
+        if !valid_id(&take.id) {
+            anyhow::bail!("Invalid take ID");
+        }
+        for suffix in ["script", "srt", "wav", "json"] {
+            match fs::remove_file(self.path(&take.id, suffix)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("Could not remove the selected take"),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save(
         &self,
         request: &Request,
         artifact: Artifact,
+        source: SourceKind,
+        original: &str,
         srt: Option<&str>,
     ) -> Result<Take> {
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -95,51 +122,46 @@ impl TakeStore {
             excerpt: request
                 .text
                 .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
+                .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+                .skip(1)
                 .take(90)
                 .collect(),
             engine: request.engine.label().into(),
             voice: request.voice.clone(),
             duration: artifact.duration_seconds,
             has_subtitles: srt.is_some(),
+            source: Some(source),
         };
         let audio = self.wav(&take);
-        let metadata = self.path(&take.id, "json");
-        let mut wav = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&audio)?;
+        let mut created = Vec::new();
         let save = (|| -> Result<()> {
-            wav.write_all(&artifact.wav)?;
-            drop(wav);
+            self.write_new(&audio, &artifact.wav)?;
+            created.push(audio);
+            let path = self.original_path(&take);
+            self.write_new(&path, original.as_bytes())?;
+            created.push(path);
             if let Some(srt) = srt {
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(self.subtitle_file(&take))?
-                    .write_all(srt.as_bytes())?;
+                let path = self.subtitle_file(&take);
+                self.write_new(&path, srt.as_bytes())?;
+                created.push(path);
             }
-            let pending = self.path(&take.id, "pending");
-            let mut json = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&pending)?;
-            serde_json::to_writer(&mut json, &take)?;
-            drop(json);
-            fs::rename(pending, metadata)?;
+            self.write_new(&self.path(&take.id, "json"), &serde_json::to_vec(&take)?)?;
             Ok(())
         })();
         if let Err(error) = save {
-            let _ = fs::remove_file(audio);
-            if srt.is_some() {
-                let _ = fs::remove_file(self.subtitle_file(&take));
+            for path in created {
+                let _ = fs::remove_file(path);
             }
-            let _ = fs::remove_file(self.path(&take.id, "pending"));
             return Err(error).context("Could not save the generated take");
         }
         Ok(take)
+    }
+
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+        file.write_all(bytes)?;
+        file.persist_noclobber(path)?;
+        Ok(())
     }
 }
 
@@ -156,7 +178,7 @@ fn valid_id(id: &str) -> bool {
 enum Operation {
     Single,
     Dialogue(dialogue::Job),
-    Subtitles(subtitles::Job),
+    Subtitles(subtitles::Job, String),
 }
 
 struct Job {
@@ -189,16 +211,39 @@ impl StudioWorker {
                             }
                             backend.synthesize(request)
                         };
-                        let audio = match job.operation {
-                            Operation::Single => say(job.request.clone())?,
-                            Operation::Dialogue(dialogue) => dialogue::render(dialogue, &mut say)?,
-                            Operation::Subtitles(subtitles) => {
+                        match job.operation {
+                            Operation::Single => {
+                                let audio = say(job.request.clone())?;
+                                store.save(
+                                    &job.request,
+                                    audio,
+                                    SourceKind::Text,
+                                    &job.request.text,
+                                    None,
+                                )
+                            }
+                            Operation::Dialogue(dialogue) => {
+                                let audio = dialogue::render(dialogue, &mut say)?;
+                                store.save(
+                                    &job.request,
+                                    audio,
+                                    SourceKind::Dialogue,
+                                    &job.request.text,
+                                    None,
+                                )
+                            }
+                            Operation::Subtitles(subtitles, original) => {
                                 let (audio, srt) =
                                     subtitles::render(subtitles, &job.request, &mut say)?;
-                                return store.save_with_subtitles(&job.request, audio, Some(&srt));
+                                store.save(
+                                    &job.request,
+                                    audio,
+                                    SourceKind::Subtitles,
+                                    &original,
+                                    Some(&srt),
+                                )
                             }
-                        };
-                        store.save(&job.request, audio)
+                        }
                     })();
                     let _ = job.result.send(outcome);
                 }
@@ -222,8 +267,9 @@ impl StudioWorker {
         &self,
         request: Request,
         job: subtitles::Job,
+        original: String,
     ) -> Result<oneshot::Receiver<Result<Take>>> {
-        self.submit(request, Operation::Subtitles(job))
+        self.submit(request, Operation::Subtitles(job, original))
     }
 
     fn submit(
@@ -269,13 +315,24 @@ mod tests {
                     duration_seconds: 1.25,
                     sample_rate: 24000,
                 },
+                SourceKind::Text,
+                &req.text,
+                None,
             )
             .unwrap();
         fs::write(temp.path().join("invalid.json"), b"not json").unwrap();
         assert_eq!(store.load().unwrap(), vec![take.clone()]);
         assert_eq!(take.excerpt, "Xin chào");
         assert_eq!(fs::read(store.wav(&take)).unwrap(), [1, 2, 3]);
-        fs::remove_file(store.wav(&take)).unwrap();
+        assert_eq!(
+            fs::read_to_string(store.original_path(&take)).unwrap(),
+            req.text
+        );
+        let unrelated = temp.path().join("unrelated.wav");
+        fs::write(&unrelated, b"keep").unwrap();
+        store.remove(&take).unwrap();
+        assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+        assert!(!store.original_path(&take).exists());
         assert!(store.load().unwrap().is_empty());
         assert!(!valid_id("../outside"));
     }

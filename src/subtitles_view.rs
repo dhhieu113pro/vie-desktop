@@ -128,6 +128,7 @@ impl Studio {
                 cues,
                 progress: progress.clone(),
             },
+            source.to_string(),
         ) {
             Ok(receiver) => receiver,
             Err(error) => {
