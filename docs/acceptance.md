@@ -4,6 +4,8 @@ The native GPUI client is available on the private repository's `main`. It is no
 
 ## Verified on Linux
 
+System, Light and Dark appearance are selectable. The GPUI window was checked in both monochrome themes, including Dark after an app restart.
+
 | Workflow | Evidence |
 | --- | --- |
 | Studio, Batch, Dialogue and History | GPUI produced and retained audio takes, including ordered dialogue, Batch stop/resume and same-base WAV/SRT, and history search, restore and scoped deletion. |

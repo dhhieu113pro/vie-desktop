@@ -1,3 +1,4 @@
+mod appearance;
 mod audio_export;
 mod audio_export_view;
 mod backend;
@@ -49,7 +50,7 @@ use gpui_kit::{
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
 
 use backend::{Engine, Request};
-use preferences::Preferences;
+use preferences::{Appearance, Preferences};
 use studio::{SourceKind, StudioWorker, Take, TakeStore};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,7 @@ impl Playback {
 struct Studio {
     page: Page,
     english: bool,
+    appearance: Appearance,
     text: Entity<TextareaState>,
     batch_text: Entity<TextareaState>,
     dialogue_text: Entity<TextareaState>,
@@ -201,9 +203,17 @@ impl Studio {
             .as_ref()
             .map(|store| Preferences::read(store.root()))
             .unwrap_or_default();
+        appearance::apply(prefs.appearance, window, cx);
+        _subscriptions.push(cx.observe_window_appearance(window, |s, window, cx| {
+            if s.appearance == Appearance::System {
+                appearance::apply(s.appearance, window, cx);
+                cx.notify();
+            }
+        }));
         Self {
             page: Page::Studio,
             english: prefs.english,
+            appearance: prefs.appearance,
             text,
             batch_text,
             dialogue_text,
@@ -272,6 +282,7 @@ impl Studio {
         };
         let prefs = Preferences {
             english: self.english,
+            appearance: self.appearance,
             engine: self.engine,
             voice: self.voice.into(),
             language: self.language.into(),
@@ -1090,6 +1101,28 @@ impl Render for Studio {
         } else {
             None
         };
+        let (appearance_icon, appearance_label) = match self.appearance {
+            Appearance::System => (
+                gpui_kit::assets::IconName::Monitor,
+                self.tr("Hệ thống", "System"),
+            ),
+            Appearance::Light => (gpui_kit::assets::IconName::Sun, self.tr("Sáng", "Light")),
+            Appearance::Dark => (gpui_kit::assets::IconName::Moon, self.tr("Tối", "Dark")),
+        };
+        let theme_button = Button::new("toggle-appearance")
+            .outline()
+            .icon(appearance_icon)
+            .label(appearance_label)
+            .tooltip(self.tr(
+                "Đổi giao diện: Hệ thống, Sáng, Tối",
+                "Cycle appearance: System, Light, Dark",
+            ))
+            .on_click(cx.listener(|s, _, window, cx| {
+                s.appearance = s.appearance.next();
+                appearance::apply(s.appearance, window, cx);
+                s.save_preferences();
+                cx.notify();
+            }));
         let can_play = self.selected.is_some() && self.store.is_some();
         let export_subtitle = self.selected.as_ref().filter(|t| t.has_subtitles).map(|_| {
             Button::new("export-srt")
@@ -1119,14 +1152,16 @@ impl Render for Studio {
                             ),
                     )
                     .child(
-                        Button::new("toggle-language")
-                            .outline()
-                            .label(if self.english { "VI" } else { "EN" })
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.english = !s.english;
-                                s.save_preferences();
-                                cx.notify();
-                            })),
+                        h_flex().gap_2().child(theme_button).child(
+                            Button::new("toggle-language")
+                                .outline()
+                                .label(if self.english { "VI" } else { "EN" })
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.english = !s.english;
+                                    s.save_preferences();
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             )
             .child(
