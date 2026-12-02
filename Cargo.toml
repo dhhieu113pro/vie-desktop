@@ -15,6 +15,7 @@ futures-channel = "0.3"
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "57db94a3eaa74709237dfb37c61e764759b1906e" }
 hound = "3.5"
 lopdf = { version = "0.47", default-features = false }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 quick-xml = "0.37.5"
 rodio = { version = "0.21", default-features = false, features = ["playback", "wav"] }
 serde = { version = "1", features = ["derive"] }

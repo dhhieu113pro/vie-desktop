@@ -1140,29 +1140,51 @@ impl Render for Studio {
     }
 }
 
+fn run_smoke(engine: Engine, output: &std::path::Path) -> Result<()> {
+    use std::io::Write as _;
+    anyhow::ensure!(
+        output
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav")),
+        "Choose a .wav output filename."
+    );
+    anyhow::ensure!(
+        output
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "Choose a new WAV filename; existing files are not replaced."
+    );
+    let take = backend::Backend::from_env()?.synthesize(engine.smoke_request())?;
+    let directory = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&take.wav)?;
+    file.persist_noclobber(output)?;
+    println!(
+        "{} generated {:.2} s of mono PCM at {} Hz",
+        engine.label(),
+        take.duration_seconds,
+        take.sample_rate
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let open = match arguments.as_slice() {
-        [flag, output] if flag == "--smoke" => {
-            let take = backend::Backend::from_env()?.synthesize(Request {
-                engine: Engine::Kokoro,
-                voice: "af_heart".into(),
-                language: Some("en-us".into()),
-                speed: 1.0,
-                text: "Hello from Vie Studio.".into(),
-            })?;
-            use std::io::Write as _;
-            let mut file = File::options().write(true).create_new(true).open(output)?;
-            file.write_all(&take.wav)?;
-            println!(
-                "Generated {:.2} s of mono PCM at {} Hz",
-                take.duration_seconds, take.sample_rate
-            );
-            return Ok(());
+        [flag, output] if flag == "--smoke" => return run_smoke(Engine::Kokoro, output.as_ref()),
+        [flag, model, output] if flag == "--smoke" => {
+            let engine = Engine::ALL
+                .into_iter()
+                .find(|engine| model == engine.model_id())
+                .ok_or_else(|| anyhow!("Choose vieneu-turbo, kokoro, or supertonic-3."))?;
+            return run_smoke(engine, output.as_ref());
         }
         [flag, path] if flag == "--open" => Some(PathBuf::from(path)),
         [] => None,
-        _ => anyhow::bail!("Usage: vie-desktop [--open DOCUMENT | --smoke OUTPUT.wav]"),
+        _ => anyhow::bail!("Usage: vie-desktop [--open DOCUMENT | --smoke [MODEL] OUTPUT.wav]"),
     };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)

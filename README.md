@@ -29,9 +29,9 @@ python3 scripts/fetch-hosted-pack.py kokoro "$VIE_MODELS_DIR"
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run
 ```
 
-For Vietnamese Turbo, fetch `vieneu-turbo` instead, select VieNeu Turbo, and set `SEA_G2P_BIN="$VIE_MODELS_DIR/sea_g2p.bin"` if not already set. Supertonic uses the `supertonic-3` pack. For all engines in one directory, use Vie's `scripts/fetch-smoke-models.py` and set `VIE_MODELS_DIR` to that directory. Model and native library files are not bundled.
+For Vietnamese Turbo, install `vieneu-turbo` and set `SEA_G2P_LIB` to the compatible library from `prepare-desktop.py`. The hosted Turbo pack includes the dictionary at its own `sea_g2p.bin`; leave `SEA_G2P_BIN` unset to use that file, or point it to a compatible custom dictionary for a manual installation. Supertonic uses the `supertonic-3` pack. For all engines in one directory, use Vie's `scripts/fetch-smoke-models.py` and set `VIE_MODELS_DIR` to that directory. Model and native library files are not bundled.
 
-Completed takes are stored under the OS's local application data directory in `Vie Studio` (override with `VIE_DESKTOP_DATA_DIR`). Take history stores the original script for new takes so it can be restored, along with a short excerpt and playback metadata. Scripts and audio stay in your app-data folder. History can search takes and delete the selected app-owned files without removing exported copies. Generation and export do not send text or audio to a server.
+Completed takes are stored under the OS's local application data directory in `Vie Studio` (override with `VIE_DESKTOP_DATA_DIR`). Take history stores the original script for new takes so it can be restored, along with a short excerpt and playback metadata. Scripts and audio stay in your app-data folder. History can search takes and delete the selected app-owned files without removing exported copies. Speech is synthesized locally. Vie Desktop explicitly disables ONNX Runtime telemetry before opening any model session.
 
 For **Compose → Export MP4** or **Lecture → Export lecture MP4**, install FFmpeg on PATH with libx264, AAC, and drawtext with a working default font (typically via fontconfig). No FFmpeg executable is bundled. Silent scenes last two seconds; narrated scenes extend to fit the speech. Saving a local Compose draft records image paths, not copies, so keep the source images available. Lecture video uses the notes or falls back to the slide’s text, and keeps each slide visible long enough for the narration. Split overly dense slides; video export will not silently drop bullets. Legacy Compose templates, AI providers, and Compose project import are not part of this local workflow.
 
@@ -47,8 +47,10 @@ CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test makes_two_ordered_scenes_and_an_audio_stream -- --ignored
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test exports_lecture_with_visible_bullets_and_ordered_voice -- --ignored
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo test replaces_audio_and_muxes_adjusted_captions_without_truncating_speech -- --ignored
-# With the Kokoro pack and runtime set up, write an actual smoke sample.
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run -- --smoke /tmp/vie-smoke.wav
+# With the matching packs and native runtime configured, write test WAVs at new paths.
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run -- --smoke kokoro /tmp/vie-kokoro.wav
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run -- --smoke vieneu-turbo /tmp/vie-turbo.wav
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run -- --smoke supertonic-3 /tmp/vie-supertonic.wav
 ```
 
 Desktop acceptance: launch, switch interface languages, select an installed model, type or paste a short script, generate, play/pause, export to a new WAV, and reopen Studio to check that the take remains in History. Check missing-model errors and keyboard selection independently. Verify on macOS and Windows before distributing builds.

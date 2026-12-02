@@ -502,6 +502,20 @@ impl Engine {
         }
     }
 
+    pub fn smoke_request(self) -> Request {
+        let (language, text) = match self {
+            Self::Kokoro => ("en-us", "Hello from Vie Studio."),
+            Self::Turbo | Self::Supertonic => ("vi", "Xin chào, đây là giọng nói từ Vie Studio."),
+        };
+        Request {
+            engine: self,
+            voice: self.default_voice().into(),
+            language: Some(language.into()),
+            speed: 1.,
+            text: text.into(),
+        }
+    }
+
     pub(crate) fn required_model_file(self) -> &'static str {
         match self {
             Self::Turbo => "vieneu_turbo/config.json",
@@ -576,6 +590,30 @@ impl LoadedEngine {
     }
 }
 
+// Vie's pinned core creates the shared environment but does not expose a
+// telemetry setting. Opt out before creating any model session. ORT's C API
+// documents this call as disabling platform telemetry on supported builds.
+fn local_runtime() -> Result<OrtEnv> {
+    use ort::AsPointer as _;
+    static LOCAL: std::sync::OnceLock<Result<OrtEnv, String>> = std::sync::OnceLock::new();
+    LOCAL
+        .get_or_init(|| {
+            let runtime = OrtEnv::from_env()?;
+            // SAFETY: env is the live ORT handle from the same pinned crate and
+            // dynamic library as the function table. The status conversion owns
+            // and releases a non-null error status; it never owns the env.
+            unsafe {
+                ort::Error::result_from_status((ort::api().DisableTelemetryEvents)(
+                    runtime.environment().ptr(),
+                ))
+            }
+            .map_err(|error| format!("Disable ONNX Runtime telemetry: {error}"))?;
+            Ok(runtime)
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
 pub struct Backend {
     roots: crate::models::Roots,
     loaded_root: Option<PathBuf>,
@@ -608,7 +646,7 @@ impl Backend {
         {
             self.loaded = None;
             self.loaded_root = None;
-            let ort = OrtEnv::from_env().map_err(anyhow::Error::msg).context(
+            let ort = local_runtime().context(
                 "Initialize ONNX Runtime (set ORT_DYLIB_PATH to a compatible shared library before launching Vie)",
             )?;
             let loaded = match request.engine {
@@ -694,6 +732,15 @@ fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Artifact> {
 mod tests {
     use super::*;
     use hound::WavReader;
+
+    #[test]
+    fn smoke_requests_use_supported_preset_voices_and_languages() {
+        for engine in Engine::ALL {
+            let request = engine.smoke_request();
+            assert!(request.validate().is_ok(), "{engine:?}");
+            assert_eq!(request.engine, engine);
+        }
+    }
 
     #[test]
     fn exported_audio_is_mono_pcm_with_the_model_rate() {
