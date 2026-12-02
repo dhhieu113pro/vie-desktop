@@ -2,7 +2,7 @@
 
 Native GPUI port of Voice Studio. The app calls the pinned Vie Rust core in-process, without Tauri, a webview, a loopback server, or a cloud synthesis service.
 
-The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls, TXT import, saved preferences, and local take history. The interface supports Vietnamese and English. See [the migration plan](docs/port-plan.md) for what still needs porting.
+The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls, TXT import, saved preferences, and local take history. Batch Studio accepts the old `[P1]` script markers and exports ordered WAVs as a ZIP. The interface supports Vietnamese and English. See [the migration plan](docs/port-plan.md) for what still needs porting.
 
 ## Run from source
 

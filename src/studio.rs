@@ -129,6 +129,7 @@ struct Job {
     result: oneshot::Sender<Result<Take>>,
 }
 
+#[derive(Clone)]
 pub struct StudioWorker(mpsc::Sender<Job>);
 
 impl StudioWorker {

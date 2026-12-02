@@ -18,7 +18,7 @@ The Tauri binary in [vieneu-rs](https://github.com/dhhieu113pro/vieneu-rs/tree/8
 | Shared transport, WAV export, saved takes | First slice: play/pause, native Save dialog, local JSON/WAV history |
 | Settings, runtime and model manager | First slice exposes setup and actionable errors. Next: downloadable packs with verified checksums, and storage controls. Engine, voice, language, speed and interface language are saved locally |
 | Import/editing aids, pronunciation dictionary, history actions | UTF-8 TXT import is implemented. Next: dictionary, keyboard shortcuts, searchable history, deletion and reassignment of originals |
-| Batch, dialogue, and SRT | After core take workflow: explicit serialized job queue, cancellation between segments, saved project state and export |
+| Batch, dialogue, and SRT | Batch supports the original markers, sequential WAV generation, stop after the current take, and ZIP export. Batch SRT/seed parity, Dialogue, and SRT projects remain |
 | PDF/lecture, Compose, and video dubbing | Separate workflow ports. These depend on document/media/transcription/project services not supplied by Vie core |
 | Voice cloning, providers, remote access, updater | Separate product decisions. Reuse Vie enrollment only with clear consent and local file boundaries; do not bring over a network listener by default |
 
