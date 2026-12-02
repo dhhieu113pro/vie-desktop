@@ -11,10 +11,10 @@ impl Studio {
             .gap_4()
             .child(div().text_2xl().font_semibold().child(self.tr("Lồng tiếng phụ đề", "Subtitle dubbing")))
             .child(div().text_sm().text_color(muted).child(self.tr(
-                "Dán hoặc mở SRT. Vie giữ mốc bắt đầu nếu có thể, dịch câu chồng nhau và xuất mốc thực tế.",
-                "Paste or open SRT. Vie preserves start times where possible, shifts overlaps, and exports adjusted cues.",
+                "Dán hoặc mở SRT/WebVTT. Vie giữ mốc bắt đầu nếu có thể, dịch câu chồng nhau và xuất mốc thực tế.",
+                "Paste or open SRT/WebVTT. Vie preserves start times where possible, shifts overlaps, and exports adjusted cues.",
             )))
-            .child(Button::new("open-srt").outline().label(self.tr("Mở SRT…", "Open SRT…"))
+            .child(Button::new("open-srt").outline().label(self.tr("Mở SRT/WebVTT…", "Open SRT/WebVTT…"))
                 .on_click(cx.listener(|state, _, window, cx| state.import_srt(window, cx))))
             .child(Textarea::new(&self.subtitle_text).h(px(250.)))
             .child(div().text_sm().text_color(muted).child(format!(
@@ -63,7 +63,15 @@ impl Studio {
                 let text = cx
                     .background_executor()
                     .spawn(async move {
-                        let text = text_import::read_ext(&path, "srt")?;
+                        let extension = path
+                            .extension()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if !matches!(extension.as_str(), "srt" | "vtt") {
+                            anyhow::bail!("Choose an SRT or WebVTT file.");
+                        }
+                        let text = text_import::read_ext(&path, &extension)?;
                         if subtitles::parse(&text)?.is_empty() {
                             anyhow::bail!("This file has no subtitle cues.");
                         }

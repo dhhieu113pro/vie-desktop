@@ -29,7 +29,23 @@ pub fn parse(text: &str) -> Result<Vec<Cue>> {
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    for line in normalized.lines().chain(std::iter::once("")) {
+    let mut lines = normalized.lines().peekable();
+    let vtt = lines.peek().is_some_and(|line| {
+        line.strip_prefix("WEBVTT")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '\t']))
+    });
+    if vtt {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim().is_empty() {
+                break;
+            }
+            if line.contains("-->") {
+                bail!("WebVTT needs a blank line after its header.");
+            }
+        }
+    }
+    for line in lines.chain(std::iter::once("")) {
         if !line.trim().is_empty() {
             block.push(line.trim());
             continue;
@@ -37,8 +53,17 @@ pub fn parse(text: &str) -> Result<Vec<Cue>> {
         if block.is_empty() {
             continue;
         }
+        if vtt
+            && (matches!(block[0], "NOTE" | "STYLE" | "REGION")
+                || block[0]
+                    .strip_prefix("NOTE")
+                    .is_some_and(|tail| tail.starts_with([' ', '\t'])))
+        {
+            block.clear();
+            continue;
+        }
         let index = result.len() + 1;
-        let cue = parse_block(&block).with_context(|| format!("Subtitle cue {index}"))?;
+        let cue = parse_block(&block, vtt).with_context(|| format!("Subtitle cue {index}"))?;
         if result
             .last()
             .is_some_and(|prev: &Cue| prev.start_ms > cue.start_ms)
@@ -54,18 +79,23 @@ pub fn parse(text: &str) -> Result<Vec<Cue>> {
     Ok(result)
 }
 
-fn parse_block(lines: &[&str]) -> Result<Cue> {
-    let index = usize::from(lines[0].bytes().all(|b| b.is_ascii_digit()));
+fn parse_block(lines: &[&str], vtt: bool) -> Result<Cue> {
+    let index = usize::from(if vtt {
+        !lines[0].contains("-->")
+    } else {
+        lines[0].bytes().all(|b| b.is_ascii_digit())
+    });
     let (start, end) = lines
         .get(index)
         .and_then(|s| s.split_once("-->"))
-        .context("Expected an SRT time range (00:00:00,000 --> 00:00:01,000).")?;
-    let start_ms = time_ms(start.trim())?;
-    let end_ms = time_ms(end.split_whitespace().next().unwrap_or_default())?;
+        .context("Expected a subtitle time range (00:00:00,000 --> 00:00:01,000).")?;
+    let start_ms = time_ms(start.trim(), vtt)?;
+    let end_ms = time_ms(end.split_whitespace().next().unwrap_or_default(), vtt)?;
     if start_ms >= end_ms || end_ms > MAX_MS {
         bail!("Cue needs a positive duration within the first 30 minutes.");
     }
     let text = lines[index + 1..].join("\n");
+    let text = if vtt { plain_vtt(&text) } else { text };
     if text.trim().is_empty() {
         bail!("Cue has no text.");
     }
@@ -76,18 +106,25 @@ fn parse_block(lines: &[&str]) -> Result<Cue> {
     })
 }
 
-fn time_ms(value: &str) -> Result<u64> {
+fn time_ms(value: &str, vtt: bool) -> Result<u64> {
     let invalid = || anyhow!("Invalid timecode '{value}'.");
-    let (main, millis) = value.split_once([',', '.']).ok_or_else(invalid)?;
+    let (main, millis) = if vtt {
+        value.split_once('.')
+    } else {
+        value.split_once([',', '.'])
+    }
+    .ok_or_else(invalid)?;
     let parts: Vec<_> = main.split(':').collect();
-    let [hours, minutes, seconds] = parts.as_slice() else {
-        return Err(invalid());
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [h, m, s] => (*h, *m, *s),
+        [m, s] if vtt => ("00", *m, *s),
+        _ => return Err(invalid()),
     };
     if hours.len() != 2
         || minutes.len() != 2
         || seconds.len() != 2
         || millis.len() != 3
-        || ![hours, minutes, seconds, &millis]
+        || ![hours, minutes, seconds, millis]
             .iter()
             .all(|v| v.bytes().all(|b| b.is_ascii_digit()))
     {
@@ -103,6 +140,33 @@ fn time_ms(value: &str) -> Result<u64> {
         return Err(invalid());
     }
     Ok(((h * 60 + m) * 60 + s) * 1000 + ms)
+}
+
+fn plain_vtt(source: &str) -> String {
+    let mut text = String::new();
+    let mut rest = source;
+    while let Some(open) = rest.find('<') {
+        let suffix = &rest[open + 1..];
+        let Some(close) = suffix.find('>') else {
+            break;
+        };
+        let tag = suffix[..close].trim().trim_start_matches('/');
+        let kind = tag.split(['.', ' ']).next().unwrap_or_default();
+        text.push_str(&rest[..open]);
+        if !matches!(kind, "b" | "i" | "u" | "v" | "c" | "lang" | "ruby" | "rt")
+            && time_ms(tag, true).is_err()
+        {
+            text.push_str(&rest[open..open + close + 2]);
+        }
+        rest = &suffix[close + 1..];
+    }
+    text.push_str(rest);
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&lrm;", "")
+        .replace("&rlm;", "")
+        .replace("&amp;", "&")
 }
 
 fn stamp(ms: u64) -> String {
@@ -227,6 +291,22 @@ mod tests {
     use super::*;
     use crate::backend::Engine;
     use hound::WavSpec;
+
+    #[test]
+    fn webvtt_reads_short_times_comments_cue_ids_and_plain_text() {
+        let input = "\u{feff}WEBVTT - Lesson\r\nKind: captions\r\n\r\nNOTE a comment\r\nignored\r\n\r\ncue-id\r\n00:01.250 --> 00:00:02.500 align:start\r\n<v Linh><c.blue>Hi &amp; bye</c></v>\r\n\r\n00:02.500 --> 00:03.000\r\n<00:02.750><i>Next</i>";
+        let cues = parse(input).unwrap();
+        assert_eq!(
+            cues[0],
+            Cue {
+                start_ms: 1250,
+                end_ms: 2500,
+                text: "Hi & bye".into()
+            }
+        );
+        assert_eq!(cues[1].text, "Next");
+        assert!(parse("WEBVTT\n00:01.000 --> 00:03.000\nBad").is_err());
+    }
 
     #[test]
     fn parses_srt_bom_crlf_and_multiline_but_rejects_bad_timecodes_and_order() {
