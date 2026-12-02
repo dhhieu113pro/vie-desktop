@@ -2,13 +2,13 @@
 
 Native GPUI port of Voice Studio. The app calls the pinned Vie Rust core in-process, without Tauri, a webview, a loopback server, or a cloud synthesis service.
 
-The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls and local take history. The interface supports Vietnamese and English. See [the migration plan](docs/port-plan.md) for what still needs porting.
+The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls, TXT import, saved preferences, and local take history. The interface supports Vietnamese and English. See [the migration plan](docs/port-plan.md) for what still needs porting.
 
 ## Run from source
 
 Building requires a current stable Rust toolchain, Git access to the private `dhhieu113pro/vie` repo, and the [GPUI Kit platform prerequisites](https://github.com/longbridge/gpui-kit/tree/57db94a3eaa74709237dfb37c61e764759b1906e). The desktop client also needs SoXR and a working audio output device.
 
-- **Linux:** install `build-essential`, `cmake`, `pkg-config`, `libclang-dev`, `libsoxr-dev`, `libasound2-dev`, `libfontconfig-dev`, `libxkbcommon-dev`, `libx11-dev`, `libxcb1-dev`, and `libwayland-dev`. Run in a local desktop session with working graphics and audio.
+- **Linux:** install `build-essential`, `cmake`, `pkg-config`, `libclang-dev`, `libsoxr-dev`, `libasound2-dev`, `libfontconfig-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libx11-dev`, `libxcb1-dev`, and `libwayland-dev`. Run in a local desktop session with working graphics and audio.
 - **macOS:** install Xcode command-line tools, CMake, pkg-config and SoXR (`brew install cmake pkg-config libsoxr`).
 - **Windows:** use a Visual Studio Build Tools MSVC environment. Follow the core desktop setup for the matching Windows target and use its `SOXR_INSTALL_DIR`. The Cargo manifest applies the upstream Vie patch for MSVC SoXR discovery.
 

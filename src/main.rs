@@ -1,5 +1,7 @@
 mod backend;
+mod preferences;
 mod studio;
+mod text_import;
 
 use std::{fs::File, path::PathBuf};
 
@@ -17,6 +19,7 @@ use gpui_kit::{
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
 
 use backend::{Engine, Request};
+use preferences::Preferences;
 use studio::{StudioWorker, Take, TakeStore};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,7 +66,6 @@ struct Studio {
 
 impl Studio {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let engine = Engine::Turbo;
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(10)
@@ -91,14 +93,18 @@ impl Studio {
         let worker = StudioWorker::start()
             .map_err(|err| message = Some(err.to_string()))
             .ok();
+        let prefs = store
+            .as_ref()
+            .map(|store| Preferences::read(store.root()))
+            .unwrap_or_default();
         Self {
             page: Page::Studio,
-            english: false,
+            english: prefs.english,
             text,
-            engine,
-            voice: engine.default_voice(),
-            language: engine.default_language(),
-            speed: 100,
+            engine: prefs.engine,
+            voice: prefs.voice(),
+            language: prefs.language(),
+            speed: prefs.speed(),
             store,
             worker,
             takes,
@@ -121,8 +127,72 @@ impl Studio {
             self.language = engine.default_language();
             self.speed = 100;
             self.message = None;
+            self.save_preferences();
             cx.notify();
         }
+    }
+
+    fn save_preferences(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let prefs = Preferences {
+            english: self.english,
+            engine: self.engine,
+            voice: self.voice.into(),
+            language: self.language.into(),
+            speed: self.speed,
+        };
+        if let Err(error) = prefs.write(store.root()) {
+            self.message = Some(format!("{error:#}"));
+        }
+    }
+
+    fn import_text(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let original = self.text.read(cx).value();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(self.tr("Mở văn bản TXT", "Open TXT script").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                let Some(path) = picker.await??.and_then(|paths| paths.into_iter().next()) else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let text = cx
+                    .background_executor()
+                    .spawn(async move { text_import::read(&path) })
+                    .await?;
+                Ok(Some(text))
+            }
+            .await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                match result {
+                    Ok(Some(text)) if state.text.read(cx).value() == original => {
+                        state
+                            .text
+                            .update(cx, |input, cx| input.set_value(text, window, cx));
+                        state.message = None;
+                    }
+                    Ok(Some(_)) => {
+                        state.message = Some(
+                            state
+                                .tr(
+                                    "Văn bản đã thay đổi. Hãy chọn lại tệp để nhập.",
+                                    "The script changed. Choose the file again to replace it.",
+                                )
+                                .into(),
+                        )
+                    }
+                    Ok(None) => return,
+                    Err(error) => state.message = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn generate(&mut self, cx: &mut Context<Self>) {
@@ -301,6 +371,7 @@ impl Studio {
                 .disabled(self.busy)
                 .on_click(cx.listener(move |state, _, _, cx| {
                     state.voice = id;
+                    state.save_preferences();
                     cx.notify();
                 }));
             voices = voices.child(if id == self.voice {
@@ -317,6 +388,7 @@ impl Studio {
                 .disabled(self.busy)
                 .on_click(cx.listener(move |state, _, _, cx| {
                     state.language = code;
+                    state.save_preferences();
                     cx.notify();
                 }));
             languages = languages.child(if code == self.language {
@@ -354,6 +426,14 @@ impl Studio {
                             .justify_between()
                             .gap_2()
                             .child(div().font_semibold().child(self.tr("Văn bản", "Script")))
+                            .child(
+                                Button::new("import-text")
+                                    .outline()
+                                    .label(self.tr("Thay bằng TXT…", "Replace with TXT…"))
+                                    .on_click(
+                                        cx.listener(|s, _, window, cx| s.import_text(window, cx)),
+                                    ),
+                            )
                             .child(div().text_xs().text_color(muted).child(format!(
                                 "{} {char_count}",
                                 self.tr("Ký tự:", "Characters:")
@@ -394,6 +474,7 @@ impl Studio {
                                     .disabled(!speed_enabled || self.speed <= 75)
                                     .on_click(cx.listener(|s, _, _, cx| {
                                         s.speed = (s.speed - 5).max(75);
+                                        s.save_preferences();
                                         cx.notify();
                                     })),
                             )
@@ -405,6 +486,7 @@ impl Studio {
                                     .disabled(!speed_enabled || self.speed >= 150)
                                     .on_click(cx.listener(|s, _, _, cx| {
                                         s.speed = (s.speed + 5).min(150);
+                                        s.save_preferences();
                                         cx.notify();
                                     })),
                             ),
@@ -609,6 +691,7 @@ impl Render for Studio {
                             .label(if self.english { "VI" } else { "EN" })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.english = !s.english;
+                                s.save_preferences();
                                 cx.notify();
                             })),
                     ),

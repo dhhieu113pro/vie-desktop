@@ -7,7 +7,8 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use vie_core::{OrtEnv, kokoro, supertonic, vieneu};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Engine {
     Turbo,
     Kokoro,
