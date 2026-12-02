@@ -10,7 +10,10 @@ use anyhow::{Context as _, Result, anyhow};
 use futures_channel::oneshot;
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Artifact, Backend, Request};
+use crate::{
+    backend::{Artifact, Backend, Request},
+    dialogue,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Take {
@@ -124,8 +127,14 @@ fn valid_id(id: &str) -> bool {
         && pid.bytes().all(|c| c.is_ascii_digit())
 }
 
+enum Operation {
+    Single,
+    Dialogue(dialogue::Job),
+}
+
 struct Job {
     request: Request,
+    operation: Operation,
     result: oneshot::Sender<Result<Take>>,
 }
 
@@ -145,10 +154,13 @@ impl StudioWorker {
                             backend = Some(Backend::from_env()?);
                         }
                         let store = TakeStore::open()?;
-                        let audio = backend
-                            .as_mut()
-                            .expect("backend initialized")
-                            .synthesize(job.request.clone())?;
+                        let backend = backend.as_mut().expect("backend initialized");
+                        let audio = match job.operation {
+                            Operation::Single => backend.synthesize(job.request.clone())?,
+                            Operation::Dialogue(dialogue) => {
+                                dialogue::render(dialogue, |turn| backend.synthesize(turn))?
+                            }
+                        };
                         store.save(&job.request, audio)
                     })();
                     let _ = job.result.send(outcome);
@@ -158,9 +170,29 @@ impl StudioWorker {
     }
 
     pub fn render(&self, request: Request) -> Result<oneshot::Receiver<Result<Take>>> {
+        self.submit(request, Operation::Single)
+    }
+
+    pub fn dialogue(
+        &self,
+        request: Request,
+        job: dialogue::Job,
+    ) -> Result<oneshot::Receiver<Result<Take>>> {
+        self.submit(request, Operation::Dialogue(job))
+    }
+
+    fn submit(
+        &self,
+        request: Request,
+        operation: Operation,
+    ) -> Result<oneshot::Receiver<Result<Take>>> {
         let (result, receiver) = oneshot::channel();
         self.0
-            .send(Job { request, result })
+            .send(Job {
+                request,
+                operation,
+                result,
+            })
             .map_err(|_| anyhow!("The synthesis worker stopped"))?;
         Ok(receiver)
     }

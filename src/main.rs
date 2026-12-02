@@ -1,5 +1,7 @@
 mod backend;
 mod batch;
+mod dialogue;
+mod dialogue_view;
 mod preferences;
 mod studio;
 mod text_import;
@@ -34,6 +36,7 @@ use studio::{StudioWorker, Take, TakeStore};
 enum Page {
     Studio,
     Batch,
+    Dialogue,
     History,
     Setup,
 }
@@ -60,6 +63,11 @@ struct Studio {
     english: bool,
     text: Entity<TextareaState>,
     batch_text: Entity<TextareaState>,
+    dialogue_text: Entity<TextareaState>,
+    dialogue_voices: std::collections::HashMap<String, &'static str>,
+    dialogue_picker: Option<String>,
+    dialogue_gap: u32,
+    dialogue_progress: Option<(Arc<dialogue::Progress>, usize)>,
     batch_cancel: Option<Arc<AtomicBool>>,
     batch_takes: Vec<(String, Take)>,
     batch_total: usize,
@@ -74,7 +82,7 @@ struct Studio {
     playback: Option<Playback>,
     busy: bool,
     message: Option<String>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Studio {
@@ -89,7 +97,12 @@ impl Studio {
                 .rows(10)
                 .placeholder("[P1] Xin chào!\n[P2] Chào mừng đến với Vie.")
         });
-        let _subscriptions = [&text, &batch_text].map(|input| {
+        let dialogue_text = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(10)
+                .placeholder("[Linh]: Xin chào!\n[Nam]: Chào Linh.")
+        });
+        let _subscriptions = [&text, &batch_text, &dialogue_text].map(|input| {
             cx.subscribe_in(input, window, |_, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -121,6 +134,11 @@ impl Studio {
             english: prefs.english,
             text,
             batch_text,
+            dialogue_text,
+            dialogue_voices: std::collections::HashMap::new(),
+            dialogue_picker: None,
+            dialogue_gap: 300,
+            dialogue_progress: None,
             batch_cancel: None,
             batch_takes: Vec::new(),
             batch_total: 0,
@@ -146,6 +164,8 @@ impl Studio {
     fn set_engine(&mut self, engine: Engine, cx: &mut Context<Self>) {
         if self.engine != engine && !self.busy {
             self.engine = engine;
+            self.dialogue_voices.clear();
+            self.dialogue_picker = None;
             self.voice = engine.default_voice();
             self.language = engine.default_language();
             self.speed = 100;
@@ -808,6 +828,7 @@ impl Render for Studio {
         for (index, (page, name)) in [
             (Page::Studio, self.tr("Phòng thu", "Studio")),
             (Page::Batch, self.tr("Hàng loạt", "Batch")),
+            (Page::Dialogue, self.tr("Hội thoại", "Dialogue")),
             (Page::History, self.tr("Lịch sử", "History")),
             (Page::Setup, self.tr("Thiết lập", "Setup")),
         ]
@@ -861,6 +882,7 @@ impl Render for Studio {
         let body = match self.page {
             Page::Studio => self.studio(cx).into_any_element(),
             Page::Batch => self.batch_page(cx).into_any_element(),
+            Page::Dialogue => self.dialogue_page(cx).into_any_element(),
             Page::History => self.history(cx).into_any_element(),
             Page::Setup => self.setup(cx).into_any_element(),
         };
