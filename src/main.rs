@@ -571,7 +571,6 @@ impl Studio {
         let card = cx.theme().background;
         let text_value = self.text.read(cx).value();
         let char_count = text_value.chars().count();
-        let empty = text_value.trim().is_empty();
         let speed_label = format!("{:.2}×", self.speed as f32 / 100.0);
         let speed_enabled = self.engine.supports_speed() && !self.busy;
         let mut voices = h_flex().flex_wrap().gap_2();
@@ -702,17 +701,6 @@ impl Studio {
                                     })),
                             ),
                     ),
-            )
-            .child(
-                Button::new("generate")
-                    .primary()
-                    .label(if self.busy {
-                        self.tr("Đang tạo…", "Generating…")
-                    } else {
-                        self.tr("Tạo giọng nói", "Generate speech")
-                    })
-                    .disabled(self.busy || empty || self.worker.is_none() || self.store.is_none())
-                    .on_click(cx.listener(|state, _, _, cx| state.generate(cx))),
             )
     }
 
@@ -876,6 +864,25 @@ impl Render for Studio {
             Page::History => self.history(cx).into_any_element(),
             Page::Setup => self.setup(cx).into_any_element(),
         };
+        let generate = if self.page == Page::Studio {
+            let disabled = self.busy
+                || self.text.read(cx).value().trim().is_empty()
+                || self.worker.is_none()
+                || self.store.is_none();
+            Some(
+                Button::new("generate")
+                    .primary()
+                    .label(if self.busy {
+                        self.tr("Đang tạo…", "Generating…")
+                    } else {
+                        self.tr("Tạo giọng nói", "Generate speech")
+                    })
+                    .disabled(disabled)
+                    .on_click(cx.listener(|s, _, _, cx| s.generate(cx))),
+            )
+        } else {
+            None
+        };
         let can_play = self.selected.is_some() && self.store.is_some();
         v_flex()
             .size_full()
@@ -962,7 +969,8 @@ impl Render for Studio {
                                     .label(self.tr("Xuất WAV", "Export WAV"))
                                     .disabled(!can_play)
                                     .on_click(cx.listener(|s, _, _, cx| s.export(cx))),
-                            ),
+                            )
+                            .children(generate),
                     )
                     .children(
                         self.message
@@ -1003,6 +1011,11 @@ fn main() -> Result<()> {
             cx.activate(true);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(980.), px(760.)), cx)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Vie Studio".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(580.), px(420.))),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
