@@ -177,7 +177,7 @@ fn valid_id(id: &str) -> bool {
 
 enum Operation {
     Single,
-    Dialogue(dialogue::Job),
+    Dialogue(dialogue::Job, SourceKind),
     Subtitles(subtitles::Job, String),
 }
 
@@ -235,15 +235,9 @@ impl StudioWorker {
                                     None,
                                 )
                             }
-                            Operation::Dialogue(dialogue) => {
+                            Operation::Dialogue(dialogue, source) => {
                                 let audio = dialogue::render(dialogue, &mut say)?;
-                                store.save(
-                                    &job.request,
-                                    audio,
-                                    SourceKind::Dialogue,
-                                    &job.request.text,
-                                    None,
-                                )
+                                store.save(&job.request, audio, source, &job.request.text, None)
                             }
                             Operation::Subtitles(subtitles, original) => {
                                 let (audio, srt) =
@@ -273,7 +267,15 @@ impl StudioWorker {
         request: Request,
         job: dialogue::Job,
     ) -> Result<oneshot::Receiver<Result<Take>>> {
-        self.submit(request, Operation::Dialogue(job))
+        self.submit(request, Operation::Dialogue(job, SourceKind::Dialogue))
+    }
+
+    pub fn lecture(
+        &self,
+        request: Request,
+        job: dialogue::Job,
+    ) -> Result<oneshot::Receiver<Result<Take>>> {
+        self.submit(request, Operation::Dialogue(job, SourceKind::Text))
     }
 
     pub fn subtitles(

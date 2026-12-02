@@ -7,6 +7,8 @@ mod dictionary_view;
 mod documents;
 mod documents_view;
 mod history_view;
+mod lecture;
+mod lecture_view;
 mod models;
 mod models_view;
 mod preferences;
@@ -48,6 +50,7 @@ enum Page {
     Dialogue,
     Subtitles,
     Documents,
+    Lecture,
     Dictionary,
     History,
     Setup,
@@ -80,6 +83,7 @@ struct Studio {
     document: Option<documents::Imported>,
     document_page: usize,
     document_loading: bool,
+    lecture: lecture_view::Editor,
     dictionary_text: Entity<TextareaState>,
     dictionary_saving: bool,
     subtitle_progress: Option<(Arc<dialogue::Progress>, usize)>,
@@ -174,6 +178,7 @@ impl Studio {
         let worker = StudioWorker::start()
             .map_err(|err| message = Some(err.to_string()))
             .ok();
+        let lecture = lecture_view::Editor::new(window, cx, store.as_ref().map(TakeStore::root));
         let prefs = store
             .as_ref()
             .map(|store| Preferences::read(store.root()))
@@ -188,6 +193,7 @@ impl Studio {
             document: None,
             document_page: 0,
             document_loading: false,
+            lecture,
             dictionary_text,
             dictionary_saving: false,
             subtitle_progress: None,
@@ -816,6 +822,7 @@ impl Render for Studio {
             (Page::Dialogue, self.tr("Hội thoại", "Dialogue")),
             (Page::Subtitles, self.tr("Phụ đề", "Subtitles")),
             (Page::Documents, self.tr("Tài liệu", "Documents")),
+            (Page::Lecture, self.tr("Bài giảng", "Lecture")),
             (Page::Dictionary, self.tr("Từ điển", "Dictionary")),
             (Page::History, self.tr("Lịch sử", "History")),
             (Page::Setup, self.tr("Thiết lập", "Setup")),
@@ -873,6 +880,7 @@ impl Render for Studio {
             Page::Dialogue => self.dialogue_page(cx).into_any_element(),
             Page::Subtitles => self.subtitle_page(cx).into_any_element(),
             Page::Documents => self.document_page(cx).into_any_element(),
+            Page::Lecture => self.lecture_page(cx).into_any_element(),
             Page::Dictionary => self.dictionary_page(cx).into_any_element(),
             Page::History => self.history(cx).into_any_element(),
             Page::Setup => self.setup(cx).into_any_element(),
