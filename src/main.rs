@@ -1,3 +1,5 @@
+mod audio_export;
+mod audio_export_view;
 mod backend;
 mod batch;
 mod compose;
@@ -97,6 +99,7 @@ struct Studio {
     dictionary_saving: bool,
     subtitle_progress: Option<(Arc<dialogue::Progress>, usize)>,
     video_export: Option<Arc<AtomicBool>>,
+    mp3_exporting: bool,
     dialogue_voices: std::collections::HashMap<String, &'static str>,
     dialogue_picker: Option<String>,
     dialogue_gap: u32,
@@ -213,6 +216,7 @@ impl Studio {
             dictionary_saving: false,
             subtitle_progress: None,
             video_export: None,
+            mp3_exporting: false,
             dialogue_voices: std::collections::HashMap::new(),
             dialogue_picker: None,
             dialogue_gap: 300,
@@ -1128,6 +1132,7 @@ impl Render for Studio {
                                     .disabled(!can_play)
                                     .on_click(cx.listener(|s, _, _, cx| s.export(false, cx))),
                             )
+                            .child(self.export_mp3_button(cx))
                             .children(export_subtitle)
                             .children(generate),
                     )

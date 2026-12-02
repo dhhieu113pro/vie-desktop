@@ -1,0 +1,22 @@
+# Port acceptance
+
+The native GPUI client is available on the private repository's `main`. It is not a drop-in replacement for the Tauri app yet. Build from the pinned source dependencies in the [README](../README.md); the legacy app and its data are unchanged.
+
+## Verified on Linux
+
+| Workflow | Evidence |
+| --- | --- |
+| Studio, Batch, Dialogue and History | GPUI produced and retained audio takes, including ordered dialogue, Batch stop/resume and same-base WAV/SRT, and history search, restore and scoped deletion. |
+| Documents and Lecture | The GPUI reader opened a multipage PDF and rendered a selected page. Lecture restored a local draft and generated a single ordered narration WAV. |
+| Compose and MP4 | GPUI saved reordered scenes. FFmpeg tests checked codecs, scene order, visible lecture bullets, captions, and audio alignment. Video dubbing preserved the source file. |
+| Audio export | The FFmpeg integration test encoded a saved WAV to MP3 without modifying it and left no output on failure. |
+| Model Setup | The app installed the official checksummed packs. Kokoro, VieNeu Turbo and Supertonic 3 produced non-silent mono PCM at 24, 48 and 44.1 kHz respectively. This is a functionality check, not a verified no-network run. |
+
+Normal Rust tests do not execute ONNX. With FFmpeg and ffprobe installed, `cargo test -- --ignored` exercises exported files using synthetic PCM by default. Keep the real-voice test overrides unset until offline runtime verification is cleared.
+
+## Before replacing the Tauri build
+
+- Verify the matching pinned ONNX Runtime build has no unauthorized outbound telemetry. The desktop code disables platform telemetry before opening model sessions, but a runtime network warning during verification remains unresolved. Do not distribute a build as fully offline until this check passes.
+- Test a clean authenticated checkout and lockfile on each intended OS. Verify native open and save dialogs, audible playback, model install/removal, permissions, cancel and restart, and full-disk failure. Linux testing used a virtual display, not a physical sound device. macOS and Windows builds have not been verified.
+- Keep packaging and signing separate from the source port. Audit model, voice, runtime and codec redistribution terms before bundling dependencies.
+- Decide which legacy features are release requirements. Custom-voice enrollment, legacy visual templates and project management, transcription and translation, and cloud providers are not yet ported. The desktop app intentionally does not expose the old remote-access listener or updater.

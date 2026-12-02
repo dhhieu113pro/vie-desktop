@@ -12,7 +12,7 @@ use std::{
 pub const LOCAL: &[&str] = &["-protocol_whitelist", "file,pipe"];
 
 pub fn check(cancel: &AtomicBool) -> Result<()> {
-    ensure!(!cancel.load(Ordering::Relaxed), "Video export cancelled.");
+    ensure!(!cancel.load(Ordering::Relaxed), "Media export cancelled.");
     Ok(())
 }
 
@@ -139,7 +139,7 @@ pub fn publish_file(
     } else {
         staged
             .persist_noclobber(destination)
-            .context("Choose a new MP4 filename; existing files cannot be replaced here.")?;
+            .context("Could not save the new media file without replacing an existing file.")?;
     }
     Ok(())
 }
