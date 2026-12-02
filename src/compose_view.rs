@@ -9,6 +9,7 @@ pub(super) struct Editor {
     narration: Entity<TextareaState>,
     choosing: bool,
     saving: bool,
+    transferring_project: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -37,6 +38,7 @@ impl Editor {
             narration,
             choosing: false,
             saving: false,
+            transferring_project: false,
             _subscriptions: subscriptions,
         };
         editor.load(window, cx);
@@ -111,7 +113,17 @@ impl Studio {
                     .label(if e.project.portrait { self.tr("Dọc 9:16", "Portrait 9:16") } else { self.tr("Ngang 16:9", "Landscape 16:9") })
                     .on_click(cx.listener(|s, _, _, cx| { s.compose.project.portrait ^= true; cx.notify(); })))
                 .child(Button::new("compose-save").outline().label(self.tr("Lưu bản nháp", "Save local draft"))
-                    .disabled(e.saving || self.store.is_none()).on_click(cx.listener(|s, _, _, cx| s.compose_save(cx)))))
+                    .disabled(e.saving || self.store.is_none()).on_click(cx.listener(|s, _, _, cx| s.compose_save(cx))))
+                .child(Button::new("compose-open-project").outline().label(self.tr("Mở dự án JSON…", "Open JSON project…"))
+                    .disabled(e.choosing || e.transferring_project)
+                    .on_click(cx.listener(|s, _, window, cx| s.open_compose_project(window, cx))))
+                .child(Button::new("compose-export-project").outline().label(self.tr("Xuất dự án văn bản…", "Export text project…"))
+                    .disabled(e.transferring_project)
+                    .on_click(cx.listener(|s, _, _, cx| s.export_compose_project(cx)))))
+            .child(div().text_sm().text_color(muted).child(self.tr(
+                "JSON giữ tiêu đề và lời dẫn. Hãy chọn lại ảnh sau khi mở dự án.",
+                "JSON carries scene titles and narration. Reattach stills after opening a project.",
+            )))
             .child(h_flex().gap_2().flex_wrap()
                 .child(Button::new("compose-prev").outline().label("‹").disabled(e.index == 0 || e.choosing)
                     .on_click(cx.listener(|s, _, window, cx| { s.compose.step(-1, false, window, cx); cx.notify(); })))
@@ -176,6 +188,142 @@ impl Studio {
                     Ok(()) => s.tr("Đã lưu bản nháp video.", "Video draft saved.").into(),
                     Err(error) => format!("{error:#}"),
                 });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn set_compose_project(
+        &mut self,
+        project: compose::Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose.project = project;
+        self.compose.index = 0;
+        self.compose.load(window, cx);
+        self.page = Page::Compose;
+        self.message = Some(
+            self.tr(
+                "Đã mở dự án. Ảnh và thiết lập giọng không được nhập.",
+                "Project opened. Images and voice settings were not imported.",
+            )
+            .into(),
+        );
+        cx.notify();
+    }
+
+    fn open_compose_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compose.choosing || self.compose.transferring_project {
+            return;
+        }
+        let original = self.compose.snapshot(cx);
+        let confirm = window.prompt(
+            PromptLevel::Info,
+            self.tr(
+                "Mở dự án thay nội dung hiện tại?",
+                "Open another Compose project?",
+            ),
+            Some(self.tr(
+                "Bản nháp đã lưu không thay đổi. Chỉ nhập văn bản và khung hình.",
+                "Your saved local draft is unchanged. Imports carry text and aspect ratio only.",
+            )),
+            &[self.tr("Hủy", "Cancel"), self.tr("Mở JSON", "Open JSON")],
+            cx,
+        );
+        self.compose.transferring_project = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                if confirm.await != Ok(1) {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                let picker = this.update_in(cx, |_, _, cx| {
+                    cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some("Open Compose JSON".into()),
+                    })
+                })?;
+                let Some(path) = picker.await??.and_then(|paths| paths.into_iter().next()) else {
+                    return Ok(None);
+                };
+                Ok(Some(
+                    cx.background_executor()
+                        .spawn(async move { compose_project::open(&path) })
+                        .await?,
+                ))
+            }
+            .await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                s.compose.transferring_project = false;
+                match result {
+                    Ok(Some(project))
+                        if !s.compose.choosing
+                            && s.compose.snapshot(cx) == original
+                            && s.page == Page::Compose =>
+                    {
+                        s.set_compose_project(project, window, cx)
+                    }
+                    Ok(Some(_)) => {
+                        s.message = Some(
+                            s.tr(
+                                "Bản nháp đã thay đổi; không thay thế.",
+                                "Compose changed while opening; the draft was not replaced.",
+                            )
+                            .into(),
+                        )
+                    }
+                    Ok(None) => {}
+                    Err(error) => s.message = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn export_compose_project(&mut self, cx: &mut Context<Self>) {
+        if self.compose.transferring_project {
+            return;
+        }
+        let project = self.compose.snapshot(cx);
+        let directory = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let picker = cx.prompt_for_new_path(&directory, Some("vie-compose.json"));
+        self.compose.transferring_project = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let Some(path) = picker.await?? else {
+                    return Ok::<_, anyhow::Error>(false);
+                };
+                let path = if path.extension().is_none() {
+                    path.with_extension("json")
+                } else {
+                    path
+                };
+                cx.background_executor()
+                    .spawn(async move { compose_project::export(&path, &project) })
+                    .await?;
+                Ok(true)
+            }
+            .await;
+            let _ = this.update(cx, |s, cx| {
+                s.compose.transferring_project = false;
+                match result {
+                    Ok(true) => {
+                        s.message = Some(
+                            s.tr("Đã xuất dự án văn bản.", "Text project exported.")
+                                .into(),
+                        )
+                    }
+                    Ok(false) => {}
+                    Err(error) => s.message = Some(format!("{error:#}")),
+                }
                 cx.notify();
             });
         })

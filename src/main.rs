@@ -3,6 +3,7 @@ mod audio_export_view;
 mod backend;
 mod batch;
 mod compose;
+mod compose_project;
 mod compose_view;
 mod dialogue;
 mod dialogue_view;
@@ -1228,6 +1229,12 @@ fn run_smoke(engine: Engine, output: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+enum StartupProject {
+    Document(PathBuf),
+    Compose(compose::Project),
+}
+
 fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let open = match arguments.as_slice() {
@@ -1239,9 +1246,14 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow!("Choose vieneu-turbo, kokoro, or supertonic-3."))?;
             return run_smoke(engine, output.as_ref());
         }
-        [flag, path] if flag == "--open" => Some(PathBuf::from(path)),
+        [flag, path] if flag == "--open" => Some(StartupProject::Document(PathBuf::from(path))),
+        [flag, path] if flag == "--open-compose" => Some(StartupProject::Compose(
+            compose_project::open(path.as_ref())?,
+        )),
         [] => None,
-        _ => anyhow::bail!("Usage: vie-desktop [--open DOCUMENT | --smoke [MODEL] OUTPUT.wav]"),
+        _ => anyhow::bail!(
+            "Usage: vie-desktop [--open DOCUMENT | --open-compose PROJECT.json | --smoke [MODEL] OUTPUT.wav]"
+        ),
     };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -1261,8 +1273,15 @@ fn main() -> Result<()> {
                 cx.new(|cx| {
                     let mut studio = Studio::new(window, cx);
                     if let Some(path) = open.clone() {
-                        studio.page = Page::Documents;
-                        studio.open_document(Some(path), cx);
+                        match path {
+                            StartupProject::Document(path) => {
+                                studio.page = Page::Documents;
+                                studio.open_document(Some(path), cx);
+                            }
+                            StartupProject::Compose(project) => {
+                                studio.set_compose_project(project, window, cx)
+                            }
+                        }
                     }
                     studio
                 })

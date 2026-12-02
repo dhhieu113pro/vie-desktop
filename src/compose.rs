@@ -199,7 +199,7 @@ impl Default for Project {
 }
 
 impl Project {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             (1..=MAX_SCENES).contains(&self.scenes.len()),
             "Compose needs 1–{MAX_SCENES} scenes."
@@ -208,6 +208,7 @@ impl Project {
             ensure!(
                 scene.title.chars().count() <= 80
                     && !scene.title.contains('\0')
+                    && !scene.narration.contains('\0')
                     && scene.narration.chars().count() <= 3_000,
                 "Scene {} exceeds the title or narration limit.",
                 i + 1
