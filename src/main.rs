@@ -4,6 +4,8 @@ mod dialogue;
 mod dialogue_view;
 mod dictionary;
 mod dictionary_view;
+mod documents;
+mod documents_view;
 mod history_view;
 mod models;
 mod models_view;
@@ -45,6 +47,7 @@ enum Page {
     Batch,
     Dialogue,
     Subtitles,
+    Documents,
     Dictionary,
     History,
     Setup,
@@ -74,6 +77,9 @@ struct Studio {
     batch_text: Entity<TextareaState>,
     dialogue_text: Entity<TextareaState>,
     subtitle_text: Entity<TextareaState>,
+    document: Option<documents::Imported>,
+    document_page: usize,
+    document_loading: bool,
     dictionary_text: Entity<TextareaState>,
     dictionary_saving: bool,
     subtitle_progress: Option<(Arc<dialogue::Progress>, usize)>,
@@ -179,6 +185,9 @@ impl Studio {
             batch_text,
             dialogue_text,
             subtitle_text,
+            document: None,
+            document_page: 0,
+            document_loading: false,
             dictionary_text,
             dictionary_saving: false,
             subtitle_progress: None,
@@ -291,7 +300,11 @@ impl Studio {
 
     fn generate(&mut self, cx: &mut Context<Self>) {
         let value = self.text.read(cx).value();
-        let text = value.trim();
+        self.generate_text(&value, cx);
+    }
+
+    fn generate_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.trim();
         if self.busy || text.is_empty() || self.store.is_none() {
             return;
         }
@@ -802,6 +815,7 @@ impl Render for Studio {
             (Page::Batch, self.tr("Hàng loạt", "Batch")),
             (Page::Dialogue, self.tr("Hội thoại", "Dialogue")),
             (Page::Subtitles, self.tr("Phụ đề", "Subtitles")),
+            (Page::Documents, self.tr("Tài liệu", "Documents")),
             (Page::Dictionary, self.tr("Từ điển", "Dictionary")),
             (Page::History, self.tr("Lịch sử", "History")),
             (Page::Setup, self.tr("Thiết lập", "Setup")),
@@ -858,6 +872,7 @@ impl Render for Studio {
             Page::Batch => self.batch_page(cx).into_any_element(),
             Page::Dialogue => self.dialogue_page(cx).into_any_element(),
             Page::Subtitles => self.subtitle_page(cx).into_any_element(),
+            Page::Documents => self.document_page(cx).into_any_element(),
             Page::Dictionary => self.dictionary_page(cx).into_any_element(),
             Page::History => self.history(cx).into_any_element(),
             Page::Setup => self.setup(cx).into_any_element(),
@@ -927,7 +942,9 @@ impl Render for Studio {
                     .items_start()
                     .child(
                         v_flex()
+                            .id("sidebar")
                             .w(px(186.))
+                            .overflow_y_scroll()
                             .h_full()
                             .flex_shrink_0()
                             .gap_6()
@@ -988,7 +1005,7 @@ impl Render for Studio {
 
 fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    match arguments.as_slice() {
+    let open = match arguments.as_slice() {
         [flag, output] if flag == "--smoke" => {
             let take = backend::Backend::from_env()?.synthesize(Request {
                 engine: Engine::Kokoro,
@@ -1006,12 +1023,13 @@ fn main() -> Result<()> {
             );
             return Ok(());
         }
-        [] => {}
-        _ => anyhow::bail!("Usage: vie-desktop [--smoke OUTPUT.wav]"),
-    }
+        [flag, path] if flag == "--open" => Some(PathBuf::from(path)),
+        [] => None,
+        _ => anyhow::bail!("Usage: vie-desktop [--open DOCUMENT | --smoke OUTPUT.wav]"),
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             cx.activate(true);
             let options = WindowOptions {
@@ -1024,7 +1042,14 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Studio::new(window, cx))
+                cx.new(|cx| {
+                    let mut studio = Studio::new(window, cx);
+                    if let Some(path) = open.clone() {
+                        studio.page = Page::Documents;
+                        studio.open_document(Some(path), cx);
+                    }
+                    studio
+                })
             })
             .expect("Could not open Vie Studio");
         });
