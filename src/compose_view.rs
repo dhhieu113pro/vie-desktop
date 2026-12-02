@@ -7,7 +7,6 @@ pub(super) struct Editor {
     index: usize,
     title: Entity<InputState>,
     narration: Entity<TextareaState>,
-    active: Option<(Arc<compose::Progress>, usize)>,
     choosing: bool,
     saving: bool,
     _subscriptions: Vec<Subscription>,
@@ -36,7 +35,6 @@ impl Editor {
             index: 0,
             title,
             narration,
-            active: None,
             choosing: false,
             saving: false,
             _subscriptions: subscriptions,
@@ -150,19 +148,13 @@ impl Studio {
                 .child(div().text_sm().text_color(muted).child(preview.chars().take(96).collect::<String>())))
             .child(h_flex().gap_2().flex_wrap()
                 .child(Button::new("compose-export").primary().label(self.tr("Xuất MP4…", "Export MP4…"))
-                    .disabled(!ready).on_click(cx.listener(|s, _, _, cx| s.compose_export(cx))))
-                .child(Button::new("compose-cancel").outline().label(self.tr("Dừng xuất", "Cancel export"))
-                    .disabled(e.active.as_ref().is_none_or(|(p, _)| p.cancelled.load(Ordering::Relaxed)))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        if let Some((p, _)) = &s.compose.active { p.cancelled.store(true, Ordering::Relaxed); }
-                        cx.notify();
-                    }))));
-        if let Some((p, total)) = &e.active {
-            view = view.child(div().text_sm().child(format!(
-                "{}: {} / {total}",
-                self.tr("Đã dựng cảnh", "Scenes rendered"),
-                p.complete.load(Ordering::Relaxed)
-            )));
+                    .disabled(!ready).on_click(cx.listener(|s, _, _, cx| {
+                        let video = compose::Video::Compose(s.compose.snapshot(cx));
+                        s.start_slide_video(video, Page::Compose, cx);
+                    })))
+                .child(self.cancel_slide_video_button(Page::Compose, cx)));
+        if let Some(progress) = self.slide_video_status(Page::Compose) {
+            view = view.child(progress);
         }
         view
     }
@@ -259,7 +251,42 @@ impl Studio {
         .detach();
     }
 
-    fn compose_export(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn slide_video_status(&self, page: Page) -> Option<Div> {
+        let (owner, p, total) = self.slide_video.as_ref()?;
+        (*owner == page).then(|| {
+            div().text_sm().child(format!(
+                "{}: {} / {total}",
+                self.tr("Đã dựng", "Rendered"),
+                p.complete.load(Ordering::Relaxed)
+            ))
+        })
+    }
+
+    pub(super) fn cancel_slide_video_button(&self, page: Page, cx: &mut Context<Self>) -> Button {
+        Button::new("slide-video-cancel")
+            .outline()
+            .label(self.tr("Dừng xuất MP4", "Cancel MP4 export"))
+            .disabled(
+                self.slide_video.as_ref().is_none_or(|(owner, p, _)| {
+                    *owner != page || p.cancelled.load(Ordering::Relaxed)
+                }),
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if let Some((owner, p, _)) = &s.slide_video
+                    && *owner == page
+                {
+                    p.cancelled.store(true, Ordering::Relaxed);
+                }
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn start_slide_video(
+        &mut self,
+        video: compose::Video,
+        page: Page,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
@@ -273,16 +300,22 @@ impl Studio {
             speed: self.speed as f32 / 100.,
             text: String::new(),
         };
-        let project = self.compose.snapshot(cx);
-        let total = project.scenes.len();
+        let total = video.len();
         let folder = dirs::video_dir()
             .or_else(dirs::download_dir)
             .or_else(dirs::home_dir)
             .unwrap_or_else(std::env::temp_dir);
-        let picker = cx.prompt_for_new_path(&folder, Some("vie-video.mp4"));
+        let picker = cx.prompt_for_new_path(
+            &folder,
+            Some(if page == Page::Lecture {
+                "vie-lecture.mp4"
+            } else {
+                "vie-video.mp4"
+            }),
+        );
         let progress = Arc::new(compose::Progress::default());
         let expected = progress.clone();
-        self.compose.active = Some((expected.clone(), total));
+        self.slide_video = Some((page, expected.clone(), total));
         self.busy = true;
         self.message = None;
         cx.notify();
@@ -298,7 +331,7 @@ impl Studio {
                 };
                 progress.check()?;
                 worker
-                    .compose(project, request, path.clone(), progress)?
+                    .slide_video(video, request, path.clone(), progress)?
                     .await
                     .map_err(|_| anyhow!("The synthesis worker stopped"))??;
                 Ok(Some(path))
@@ -306,7 +339,7 @@ impl Studio {
             .await;
             let _ = this.update(cx, |s, cx| {
                 s.busy = false;
-                s.compose.active = None;
+                s.slide_video = None;
                 s.message = match result {
                     Ok(Some(path)) => Some(format!(
                         "{}: {}",
@@ -328,10 +361,9 @@ impl Studio {
                 if !this
                     .update(cx, |s, cx| {
                         let running = s
-                            .compose
-                            .active
+                            .slide_video
                             .as_ref()
-                            .is_some_and(|(p, _)| Arc::ptr_eq(p, &expected));
+                            .is_some_and(|(_, p, _)| Arc::ptr_eq(p, &expected));
                         if running {
                             cx.notify();
                         }

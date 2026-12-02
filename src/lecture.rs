@@ -98,21 +98,22 @@ impl Project {
     }
 
     pub fn narrations(&self) -> Vec<String> {
-        self.slides
-            .iter()
-            .filter_map(|slide| {
-                if !slide.narration.trim().is_empty() {
-                    Some(slide.narration.trim().into())
-                } else {
-                    let words = std::iter::once(slide.title.as_str())
-                        .chain(slide.bullets.iter().map(String::as_str))
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                        .collect::<Vec<_>>();
-                    (!words.is_empty()).then(|| words.join(". "))
-                }
-            })
-            .collect()
+        self.slides.iter().filter_map(Slide::spoken).collect()
+    }
+}
+
+impl Slide {
+    pub fn spoken(&self) -> Option<String> {
+        if !self.narration.trim().is_empty() {
+            Some(self.narration.trim().into())
+        } else {
+            let words = std::iter::once(self.title.as_str())
+                .chain(self.bullets.iter().map(String::as_str))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>();
+            (!words.is_empty()).then(|| words.join(". "))
+        }
     }
 }
 

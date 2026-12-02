@@ -188,8 +188,8 @@ struct Job {
     result: oneshot::Sender<Result<Take>>,
 }
 
-struct ComposeJob {
-    project: compose::Project,
+struct SlideVideoJob {
+    video: compose::Video,
     request: Request,
     path: PathBuf,
     progress: std::sync::Arc<compose::Progress>,
@@ -197,7 +197,7 @@ struct ComposeJob {
 }
 
 enum WorkerMessage {
-    Compose(Box<ComposeJob>),
+    SlideVideo(Box<SlideVideoJob>),
     Generate(Job),
     Evict(oneshot::Sender<()>),
 }
@@ -215,16 +215,16 @@ impl StudioWorker {
                 while let Ok(message) = rx.recv() {
                     let job = match message {
                         WorkerMessage::Generate(job) => job,
-                        WorkerMessage::Compose(job) => {
+                        WorkerMessage::SlideVideo(job) => {
                             let job = *job;
                             let outcome = (|| -> Result<()> {
-                                let dict = if job.project.narrated() {
+                                let dict = if job.video.narrated() {
                                     Some(dictionary::Dictionary::load(TakeStore::open()?.root())?)
                                 } else {
                                     None
                                 };
                                 compose::render(
-                                    job.project,
+                                    job.video,
                                     &job.request,
                                     &job.path,
                                     &job.progress,
@@ -352,17 +352,17 @@ impl StudioWorker {
         self.submit(request, Operation::Subtitles(job, original))
     }
 
-    pub fn compose(
+    pub fn slide_video(
         &self,
-        project: compose::Project,
+        video: compose::Video,
         request: Request,
         path: PathBuf,
         progress: std::sync::Arc<compose::Progress>,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         let (result, receiver) = oneshot::channel();
         self.0
-            .send(WorkerMessage::Compose(Box::new(ComposeJob {
-                project,
+            .send(WorkerMessage::SlideVideo(Box::new(SlideVideoJob {
+                video,
                 request,
                 path,
                 progress,

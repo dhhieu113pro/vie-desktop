@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const MAX_SCENES: usize = 40;
 const MAX_DRAFT: u64 = 2 * 1024 * 1024;
@@ -19,6 +20,159 @@ const FPS: u32 = 25;
 const SAMPLE_RATE: u32 = 24_000;
 const SAMPLES_PER_FRAME: u32 = SAMPLE_RATE / FPS;
 const MAX_FRAMES: u32 = FPS * 600;
+
+// No serialized format changes: both editors turn their drafts into a transient
+// video project only when the user exports.
+pub enum Video {
+    Compose(Project),
+    Lecture(crate::lecture::Project),
+}
+
+impl Video {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Compose(p) => p.scenes.len(),
+            Self::Lecture(p) => p.slides.len(),
+        }
+    }
+
+    pub fn narrated(&self) -> bool {
+        match self {
+            Self::Compose(p) => p.narrated(),
+            Self::Lecture(p) => p.slides.iter().any(|s| s.spoken().is_some()),
+        }
+    }
+
+    fn plan(self) -> Result<(Vec<RenderScene>, bool)> {
+        match self {
+            Self::Compose(p) => {
+                p.validate()?;
+                ensure!(
+                    p.scenes.iter().any(|s| s.image.is_some()
+                        || !s.title.trim().is_empty()
+                        || !s.narration.trim().is_empty()),
+                    "Add a title, image, or narration before exporting."
+                );
+                Ok((
+                    p.scenes
+                        .into_iter()
+                        .map(|s| RenderScene {
+                            narration: s.narration,
+                            art: Visual::Compose {
+                                title: s.title,
+                                image: s.image,
+                            },
+                        })
+                        .collect(),
+                    p.portrait,
+                ))
+            }
+            Self::Lecture(p) => {
+                p.validate()?;
+                ensure!(
+                    p.slides.iter().any(|s| s.spoken().is_some()),
+                    "Add slide text or narration before exporting."
+                );
+                let total = p.slides.len();
+                let scenes = p
+                    .slides
+                    .iter()
+                    .enumerate()
+                    .map(|(i, slide)| {
+                        let art = SlideCard::new(slide, i + 1, total)
+                            .with_context(|| format!("Lecture slide {}", i + 1))?;
+                        Ok(RenderScene {
+                            narration: slide.spoken().unwrap_or_default(),
+                            art: Visual::Lecture(art),
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Ok((scenes, false))
+            }
+        }
+    }
+}
+
+struct RenderScene {
+    narration: String,
+    art: Visual,
+}
+
+enum Visual {
+    Compose {
+        title: String,
+        image: Option<PathBuf>,
+    },
+    Lecture(SlideCard),
+}
+
+struct SlideCard {
+    heading: String,
+    bullets: String,
+    eyebrow: String,
+    body_y: usize,
+    minimum_frames: u32,
+}
+
+impl SlideCard {
+    fn new(slide: &crate::lecture::Slide, number: usize, total: usize) -> Result<Self> {
+        ensure!(
+            !slide.title.contains('\0') && !slide.bullets.iter().any(|b| b.contains('\0')),
+            "Remove invalid control characters from the title or bullets."
+        );
+        let heading = title_lines(&slide.title, 39);
+        let heading_lines = heading.lines().count();
+        let body_y = if heading.is_empty() {
+            145
+        } else {
+            150 + heading_lines * 52
+        };
+        let bullets = slide
+            .bullets
+            .iter()
+            .filter(|b| !b.trim().is_empty())
+            .map(|b| format!("• {}", title_lines(b, 64).replace('\n', "\n  ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ensure!(
+            heading_lines <= 5 && body_y + bullets.lines().count() * 34 <= 651,
+            "This slide has too much text for a readable video card. Split it into more slides or shorten its title or bullets."
+        );
+        let words = slide.title.split_whitespace().count()
+            + slide
+                .bullets
+                .iter()
+                .map(|b| b.split_whitespace().count())
+                .sum::<usize>();
+        let min_seconds = words.div_ceil(3).max(3);
+        Ok(Self {
+            heading,
+            bullets,
+            eyebrow: format!("VIE LECTURE  /  {number:02} OF {total:02}"),
+            body_y,
+            minimum_frames: (min_seconds as u32).saturating_mul(FPS),
+        })
+    }
+
+    fn filters(&self, dir: &Path, filters: &mut String) -> Result<()> {
+        filters.push_str(",drawbox=x=86:y=112:w=1108:h=2:color=0x505050:t=fill");
+        fs::write(dir.join("eyebrow.txt"), &self.eyebrow)?;
+        filters.push_str(",drawtext=textfile=eyebrow.txt:expansion=none:font=monospace:fontsize=22:fontcolor=0xc6c6c6:x=86:y=68");
+        if !self.heading.is_empty() {
+            fs::write(dir.join("title.txt"), &self.heading)?;
+            filters.push_str(",drawtext=textfile=title.txt:expansion=none:font=monospace:fontsize=42:fontcolor=white:x=86:y=142:line_spacing=10");
+        }
+        if !self.bullets.is_empty() {
+            fs::write(dir.join("bullets.txt"), &self.bullets)?;
+            write!(
+                filters,
+                ",drawtext=textfile=bullets.txt:expansion=none:font=monospace:fontsize=27:fontcolor=0xf2f2f2:x=86:y={}:line_spacing=7",
+                self.body_y
+            )?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,6 +301,7 @@ fn append_voice(
     audio: &mut hound::WavWriter<std::io::BufWriter<File>>,
     artifact: Option<Artifact>,
     frames_left: u32,
+    minimum_frames: u32,
 ) -> Result<u32> {
     let mut written = 0;
     if let Some(artifact) = artifact {
@@ -159,7 +314,7 @@ fn append_voice(
         let target = (u64::from(wav.duration()) * u64::from(SAMPLE_RATE)).div_ceil(u64::from(rate));
         ensure!(
             target <= u64::from(frames_left) * u64::from(SAMPLES_PER_FRAME),
-            "Compose videos are limited to ten minutes."
+            "These videos are limited to ten minutes."
         );
         let data = wav
             .samples::<i16>()
@@ -178,10 +333,10 @@ fn append_voice(
     }
     let frames = (written + SAMPLE_RATE / 4)
         .div_ceil(SAMPLES_PER_FRAME)
-        .max(2 * FPS);
+        .max(minimum_frames);
     ensure!(
         frames <= frames_left,
-        "Compose videos are limited to ten minutes."
+        "These videos are limited to ten minutes."
     );
     for _ in written..frames * SAMPLES_PER_FRAME {
         audio.write_sample(0i16)?;
@@ -193,7 +348,7 @@ fn title_lines(title: &str, width: usize) -> String {
     let mut result = String::new();
     let mut col = 0;
     for word in title.split_whitespace() {
-        let length = word.chars().count();
+        let length = word.width();
         if col > 0 {
             if col + length + 1 > width {
                 result.push('\n');
@@ -204,45 +359,36 @@ fn title_lines(title: &str, width: usize) -> String {
             }
         }
         for ch in word.chars() {
-            if col == width {
+            let advance = ch.width().unwrap_or_default();
+            if col > 0 && col + advance > width {
                 result.push('\n');
                 col = 0;
             }
             result.push(ch);
-            col += 1;
+            col += advance;
         }
     }
     result
 }
 
 pub fn render(
-    project: Project,
+    video: Video,
     voice: &Request,
     output: &Path,
     progress: &Progress,
     mut say: impl FnMut(Request) -> Result<Artifact>,
 ) -> Result<()> {
-    project.validate()?;
     ensure!(
         output
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
         "Choose an .mp4 output file."
     );
-    ensure!(
-        project.scenes.iter().any(|s| s.image.is_some()
-            || !s.title.trim().is_empty()
-            || !s.narration.trim().is_empty()),
-        "Add a title, image, or narration before exporting."
-    );
+    let (scenes, portrait) = video.plan()?;
     let scratch = tempfile::tempdir()?;
     let dir = scratch.path();
     ffmpeg(dir, &["-version"], progress)?;
-    let (w, h) = if project.portrait {
-        (720, 1280)
-    } else {
-        (1280, 720)
-    };
+    let (w, h) = if portrait { (720, 1280) } else { (1280, 720) };
     let mut manifest = String::from("ffconcat version 1.0\n");
     let mut soundtrack = hound::WavWriter::create(
         dir.join("voice.wav"),
@@ -254,12 +400,16 @@ pub fn render(
         },
     )?;
     let mut frames_left = MAX_FRAMES;
-    for (i, scene) in project.scenes.into_iter().enumerate() {
+    for (i, scene) in scenes.into_iter().enumerate() {
         let result = (|| -> Result<()> {
             progress.check()?;
             let mut input = Vec::new();
             let canvas = format!("color=c=0x161616:s={w}x{h}:r={FPS}");
-            if let Some(path) = &scene.image {
+            let image = match &scene.art {
+                Visual::Compose { image, .. } => image.as_deref(),
+                Visual::Lecture(_) => None,
+            };
+            if let Some(path) = image {
                 let kind = stage_image(path, &dir.join("image.still"))?;
                 input.extend_from_slice(LOCAL);
                 input.extend([
@@ -284,26 +434,35 @@ pub fn render(
                 })?)
             };
             progress.check()?;
-            let frames = append_voice(&mut soundtrack, artifact, frames_left)?;
+            let minimum_frames = match &scene.art {
+                Visual::Compose { .. } => 2 * FPS,
+                Visual::Lecture(card) => card.minimum_frames,
+            };
+            let frames = append_voice(&mut soundtrack, artifact, frames_left, minimum_frames)?;
             frames_left -= frames;
             let mut filters = format!(
                 "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x161616"
             );
-            if scene.image.is_some() {
+            if image.is_some() {
                 filters.push_str(",loop=loop=-1:size=1:start=0");
             }
-            let title = title_lines(&scene.title, if project.portrait { 23 } else { 36 });
-            if !title.is_empty() {
-                fs::write(dir.join("title.txt"), title)?;
-                let y = if scene.image.is_some() {
-                    "h-th-60"
-                } else {
-                    "(h-th)/2"
-                };
-                write!(
-                    filters,
-                    ",drawtext=textfile=title.txt:expansion=none:fontsize=30:fontcolor=white:x=(w-tw)/2:y={y}:box=1:boxcolor=black@0.7:boxborderw=18:line_spacing=10"
-                )?;
+            match &scene.art {
+                Visual::Compose { title, .. } => {
+                    let title = title_lines(title, if portrait { 23 } else { 36 });
+                    if !title.is_empty() {
+                        fs::write(dir.join("title.txt"), title)?;
+                        let y = if image.is_some() {
+                            "h-th-60"
+                        } else {
+                            "(h-th)/2"
+                        };
+                        write!(
+                            filters,
+                            ",drawtext=textfile=title.txt:expansion=none:fontsize=30:fontcolor=white:x=(w-tw)/2:y={y}:box=1:boxcolor=black@0.7:boxborderw=18:line_spacing=10"
+                        )?;
+                    }
+                }
+                Visual::Lecture(card) => card.filters(dir, &mut filters)?,
             }
             let clip = format!("scene-{i:03}.mp4");
             let frame_count = frames.to_string();
@@ -336,7 +495,7 @@ pub fn render(
             progress.complete.store(i + 1, Ordering::Relaxed);
             Ok(())
         })();
-        result.with_context(|| format!("Compose scene {}", i + 1))?;
+        result.with_context(|| format!("Video scene {}", i + 1))?;
     }
     soundtrack.finalize()?;
     fs::write(dir.join("scenes.ffconcat"), manifest)?;
@@ -427,7 +586,8 @@ mod tests {
                     sample_rate: 16_000,
                     duration_seconds: 2.0
                 }),
-                MAX_FRAMES
+                MAX_FRAMES,
+                2 * FPS
             )
             .unwrap(),
             57
@@ -492,32 +652,38 @@ mod tests {
         let mut backend =
             std::env::var_os("VIE_COMPOSE_TEST_REAL_VOICE").map(|_| Backend::from_env().unwrap());
         let mut calls = 0;
-        render(project, &request, &output, &progress, |req| {
-            calls += 1;
-            assert_eq!(req.text, "This is the second scene.");
-            if let Some(backend) = &mut backend {
-                return backend.synthesize(req);
-            }
-            let mut buf = Cursor::new(Vec::new());
-            let mut wav = hound::WavWriter::new(
-                &mut buf,
-                hound::WavSpec {
-                    channels: 1,
+        render(
+            Video::Compose(project),
+            &request,
+            &output,
+            &progress,
+            |req| {
+                calls += 1;
+                assert_eq!(req.text, "This is the second scene.");
+                if let Some(backend) = &mut backend {
+                    return backend.synthesize(req);
+                }
+                let mut buf = Cursor::new(Vec::new());
+                let mut wav = hound::WavWriter::new(
+                    &mut buf,
+                    hound::WavSpec {
+                        channels: 1,
+                        sample_rate: SAMPLE_RATE,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )?;
+                for i in 0..24_000 {
+                    wav.write_sample(((i % 120) as i16 - 60) * 180)?;
+                }
+                wav.finalize()?;
+                Ok(Artifact {
+                    wav: buf.into_inner(),
                     sample_rate: SAMPLE_RATE,
-                    bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
-                },
-            )?;
-            for i in 0..24_000 {
-                wav.write_sample(((i % 120) as i16 - 60) * 180)?;
-            }
-            wav.finalize()?;
-            Ok(Artifact {
-                wav: buf.into_inner(),
-                sample_rate: SAMPLE_RATE,
-                duration_seconds: 1.0,
-            })
-        })
+                    duration_seconds: 1.0,
+                })
+            },
+        )
         .unwrap();
         assert_eq!(calls, 1);
         assert_eq!(progress.complete.load(Ordering::Relaxed), 2);
@@ -584,6 +750,171 @@ mod tests {
             .collect();
         assert!(levels[0..45600].iter().all(|&level| level < 10));
         assert!(levels[48000..].iter().any(|&level| level > 500));
+    }
+
+    fn lecture_fixture() -> crate::lecture::Project {
+        crate::lecture::Project {
+            title: "Test lecture".into(),
+            lecturer: String::new(),
+            slides: vec![
+                crate::lecture::Slide {
+                    title: "First topic".into(),
+                    bullets: vec!["First bullet".into()],
+                    narration: "Welcome to this lesson.".into(),
+                },
+                crate::lecture::Slide {
+                    title: "Second topic".into(),
+                    bullets: vec!["Next".into(), "Last".into()],
+                    narration: String::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn lecture_card_keeps_visible_bullets_and_distinct_narration() {
+        let (scenes, portrait) = Video::Lecture(lecture_fixture()).plan().unwrap();
+        assert!(!portrait);
+        let Visual::Lecture(one) = &scenes[0].art else {
+            panic!("missing lecture card")
+        };
+        let Visual::Lecture(two) = &scenes[1].art else {
+            panic!("missing lecture card")
+        };
+        assert_eq!(one.heading, "First topic");
+        assert_eq!(one.bullets, "• First bullet");
+        assert_eq!(two.bullets, "• Next\n• Last");
+        assert_eq!(scenes[0].narration, "Welcome to this lesson.");
+        assert_eq!(scenes[1].narration, "Second topic. Next. Last");
+        assert!(one.minimum_frames >= 3 * FPS);
+        assert_eq!(title_lines("世界您好", 4), "世界\n您好");
+        let mut dense = lecture_fixture();
+        dense.slides[0].bullets = vec!["long ".repeat(60); 20];
+        assert!(
+            format!("{:#}", Video::Lecture(dense).plan().err().unwrap()).contains("too much text")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, fontconfig/drawtext, AAC, plus ffprobe"]
+    fn exports_lecture_with_visible_bullets_and_ordered_voice() {
+        use crate::backend::{Backend, Engine};
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("lecture.mp4");
+        let request = Request {
+            engine: Engine::Kokoro,
+            voice: "af_heart".into(),
+            language: Some("en-us".into()),
+            speed: 1.,
+            text: String::new(),
+        };
+        let progress = Progress::default();
+        let mut backend =
+            std::env::var_os("VIE_LECTURE_TEST_REAL_VOICE").map(|_| Backend::from_env().unwrap());
+        let mut spoken = Vec::new();
+        render(
+            Video::Lecture(lecture_fixture()),
+            &request,
+            &output,
+            &progress,
+            |req| {
+                spoken.push(req.text.clone());
+                if let Some(backend) = &mut backend {
+                    return backend.synthesize(req);
+                }
+                let mut buf = Cursor::new(Vec::new());
+                let mut wav = hound::WavWriter::new(
+                    &mut buf,
+                    hound::WavSpec {
+                        channels: 1,
+                        sample_rate: SAMPLE_RATE,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )?;
+                for i in 0..24_000 {
+                    wav.write_sample(((i % 120) as i16 - 60) * 180)?;
+                }
+                wav.finalize()?;
+                Ok(Artifact {
+                    wav: buf.into_inner(),
+                    sample_rate: SAMPLE_RATE,
+                    duration_seconds: 1.,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            spoken,
+            ["Welcome to this lesson.", "Second topic. Next. Last"]
+        );
+        assert_eq!(progress.complete.load(Ordering::Relaxed), 2);
+        let probe: serde_json::Value = serde_json::from_slice(
+            &media::ffprobe(
+                dir.path(),
+                [
+                    "-show_streams",
+                    "-show_format",
+                    "-of",
+                    "json",
+                    "lecture.mp4",
+                ],
+                &progress.cancelled,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(probe["streams"][0]["codec_name"], "h264");
+        assert_eq!(probe["streams"][0]["width"], 1280);
+        assert_eq!(probe["streams"][0]["height"], 720);
+        assert_eq!(probe["streams"][1]["codec_name"], "aac");
+        let duration = probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!((6.0..11.0).contains(&duration));
+        let read_region = |at: String, y: u32| {
+            let region = format!("crop=300:26:84:{y},format=gray");
+            let frame = Command::new("ffmpeg")
+                .current_dir(dir.path())
+                .args([
+                    "-v",
+                    "error",
+                    "-ss",
+                    &at,
+                    "-i",
+                    "lecture.mp4",
+                    "-vf",
+                    &region,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                frame.status.success() && frame.stdout.len() == 300 * 26,
+                "{}",
+                String::from_utf8_lossy(&frame.stderr)
+            );
+            frame.stdout.iter().filter(|&&v| v > 160).count()
+        };
+        assert!(
+            read_region("0.8".into(), 201) > 50,
+            "First bullet was not visible"
+        );
+        assert_eq!(
+            read_region("0.8".into(), 230),
+            0,
+            "Unexpected second bullet on the first slide"
+        );
+        assert!(
+            read_region(format!("{:.2}", duration - 0.7), 230) > 50,
+            "Second slide's last bullet was not visible"
+        );
     }
 
     #[test]

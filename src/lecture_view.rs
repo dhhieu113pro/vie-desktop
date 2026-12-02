@@ -231,13 +231,27 @@ impl Studio {
                     .on_click(cx.listener(|state, _, _, cx| {
                         if let Some((p, _)) = &state.lecture.progress { p.cancelled.store(true, Ordering::Relaxed); }
                         cx.notify();
-                    }))));
+                    })))
+                .child(Button::new("lecture-mp4").outline().label(self.tr("Xuất video MP4…", "Export lecture MP4…"))
+                    .disabled(!can_render)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        let project = s.lecture.snapshot(cx);
+                        s.start_slide_video(compose::Video::Lecture(project), Page::Lecture, cx);
+                    })))
+                .child(self.cancel_slide_video_button(Page::Lecture, cx)))
+            .child(div().text_sm().text_color(muted).child(self.tr(
+                "MP4 gồm tiêu đề, các ý chính và lời dẫn từ Vie. Cần FFmpeg; chia slide dài để dễ đọc.",
+                "MP4 includes visible titles and bullets with local Vie narration. Requires FFmpeg; split crowded slides."
+            )));
         if let Some((p, total)) = &editor.progress {
             view = view.child(div().text_sm().child(format!(
                 "{}: {} / {total}",
                 self.tr("Đã tạo", "Rendered"),
                 p.complete.load(Ordering::Relaxed)
             )));
+        }
+        if let Some(progress) = self.slide_video_status(Page::Lecture) {
+            view = view.child(progress);
         }
         view.child(preview)
     }
