@@ -15,21 +15,4 @@ impl Studio {
                 .label(self.tr("Bộ máy & giọng đọc", "Engines and voices"))
                 .on_click(cx.listener(|s, _, _, cx| { s.page = Page::Setup; cx.notify(); })))
     }
-
-    pub(super) fn clone_info(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
-        workspace::panel(
-            "custom-voices-panel",
-            self.tr("Giọng tùy chỉnh", "Custom voices"),
-            v_flex().gap_3()
-                .child(div().text_sm().text_color(muted).child(self.tr(
-                    "Tạo giọng từ bản thu chưa có trong Vie Desktop. Bạn vẫn có thể dùng giọng có sẵn từ bộ máy đã cài.",
-                    "Vie Desktop cannot create a voice from a recording yet. You can still use presets from an installed engine.",
-                )))
-                .child(Button::new("custom-voices-presets")
-                    .outline().label(self.tr("Xem giọng có sẵn", "Browse preset voices"))
-                    .on_click(cx.listener(|s, _, _, cx| { s.page = Page::Studio; cx.notify(); }))),
-            cx,
-        )
-    }
 }

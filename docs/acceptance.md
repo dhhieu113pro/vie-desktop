@@ -20,14 +20,20 @@ Normal Rust tests do not execute ONNX. With FFmpeg and ffprobe installed, `cargo
 
 Run `bash scripts/smoke-ui.sh` on Linux with a Vulkan driver (Mesa lavapipe works) and the normal build dependencies. The suite renders all 12 views at wide English/Light and compact Vietnamese/Dark sizes, uses native pointer events, and checks generated WAV/SRT fixtures, navigation, draft saves, dictionary editing and settings. The geometry and workflow checks are separate from real inference, and the fixture worker cannot call ONNX. Set `VIE_UI_SMOKE_SCREENSHOTS` to save optional native captures.
 
-The FFmpeg suite separately verifies archive and media output with synthetic PCM. The platform chooser, physical speaker output and installed Windows/macOS apps are still outside this run. The Custom Voices screen is informational; it does not implement cloning. See [CIT layout mapping](cit-layout.md).
+The FFmpeg suite separately verifies archive and media output with synthetic PCM. The platform chooser, physical speaker output and installed Windows/macOS apps are still outside this run. See [CIT layout mapping](cit-layout.md).
 
-The separate [user-journey test matrix](user-journey.md) lists the tested actions and gaps per screen and provides a repeatable first-run workflow test.
+The [user-journey test matrix](user-journey.md) lists actions and gaps per screen and provides a repeatable first-run workflow test.
+
+## Custom Voices
+
+On Linux, the native workflow passed with the pinned Turbo engine under a verified no-egress process guard, using a model-generated reference WAV. The test exercised simulated file-picker cancellation and selection, rights gating, derivation to a single app-owned file, persistence of the selected voice across reopening, 48 kHz speech from new text, and scoped deletion. The reference WAV and previously generated audio were unchanged.
+
+See [Turbo voice cloning](voice-cloning.md) for the workflow, limits and test separation.
 
 ## Before replacing the Tauri build
 
 - Verify the runtime offline for each supported platform. Vie sets `ORT_DISABLE_TELEMETRY=1` before initialization and disables telemetry again before opening model sessions. With networking blocked, the pinned Linux library passed synthetic inference and the linked desktop executable passed all three real engine smokes. This does not certify other platforms or a shipped package. See [offline runtime verification](offline-runtime.md).
 - Test a clean authenticated checkout and lockfile on each intended OS. Verify native open and save dialogs, audible playback, model install/removal, permissions, cancel and restart, and full-disk failure. Linux testing used a virtual display, not a physical sound device. macOS and Windows builds have not been verified.
 - Keep packaging and signing separate from the source port. Audit model, voice, runtime and codec redistribution terms before bundling dependencies.
-- Decide which legacy features are release requirements. Custom-voice enrollment, legacy visual templates and project management, transcription and translation, and cloud providers are not yet ported. The desktop app intentionally does not expose the old remote-access listener or updater.
+- Decide which legacy features are release requirements. Legacy visual templates and project management, transcription and translation, and cloud providers are not yet ported. The desktop app intentionally does not expose the old remote-access listener or updater.
 

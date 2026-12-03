@@ -16,6 +16,10 @@ struct Journey {
 
 impl Journey {
     fn start() -> Self {
+        Self::open_instance(true)
+    }
+
+    fn open_instance(synthetic: bool) -> Self {
         let app = TestAppContext::build_with_text_system(
             TestDispatcher::new(0),
             Some("offline user journey"),
@@ -37,8 +41,10 @@ impl Journey {
                 |window, app| {
                     app.new(|cx| {
                         let mut studio = Studio::new(window, cx);
-                        studio.worker =
-                            Some(StudioWorker::start_fixture(ui_smoke::fixture_audio).unwrap());
+                        if synthetic {
+                            studio.worker =
+                                Some(StudioWorker::start_fixture(ui_smoke::fixture_audio).unwrap());
+                        }
                         studio
                     })
                 },
@@ -184,7 +190,9 @@ fn offline_user_journey() {
     j.visit(Page::Clone);
     j.click("custom-voices-presets");
     assert!(j.read(|s, _| s.page == Page::Studio));
-    println!("02 CUSTOM VOICES: opens and returns to presets; in-app enrollment unavailable");
+    println!(
+        "02 CUSTOM VOICES: opens and returns to presets; real enrollment is tested separately"
+    );
 
     assert!(j.read(|s, cx| s.text.read(cx).value().is_empty()));
     j.open("import-text", None);
@@ -385,4 +393,93 @@ fn offline_user_journey() {
     assert_eq!(restarted.take_count(), count - 1);
     assert!(restarted.read(|s, _| s.english && s.appearance == Appearance::Dark));
     println!("RESTART: saved takes, appearance and locale survived closing and reopening");
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "actual Turbo inference; only run in an independently verified no-egress environment"]
+fn offline_custom_voice_journey() {
+    let data = PathBuf::from(
+        std::env::var_os("VIE_DESKTOP_DATA_DIR").expect("isolated test data directory"),
+    );
+    let reference = PathBuf::from(
+        std::env::var_os("VIE_CLONE_TEST_WAV").expect("authorized synthetic reference WAV"),
+    );
+    assert!(data.is_dir() && data.read_dir().unwrap().next().is_none());
+    assert_eq!(std::env::var("ORT_DISABLE_TELEMETRY").as_deref(), Ok("1"));
+    let mut j = Journey::open_instance(false);
+    j.visit(Page::Setup);
+    j.click(("settings-language", 1usize));
+    j.visit(Page::Clone);
+    j.open("clone-reference", None);
+    assert!(j.read(|s, _| s.clone_source.is_none()));
+    j.open("clone-reference", Some(&reference));
+    j.text(|s| &s.clone_name, "Synthetic QA voice");
+    j.app
+        .update_window(j.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("clone-enroll").disabled(), Some(true));
+        })
+        .unwrap();
+    j.click("clone-consent");
+    j.click("clone-denoise");
+    j.click("clone-enroll");
+    j.until(
+        || j.read(|s, _| !s.busy && s.custom_voices.len() == 1),
+        "real Turbo enrollment did not complete",
+    );
+    let id = j.read(|s, _| s.custom_voices[0].id.clone());
+    assert!(custom_voices::load(&data, &id).is_ok());
+    let mut files = fs::read_dir(data.join("custom-voices")).unwrap();
+    assert_eq!(
+        files.next().unwrap().unwrap().path().extension().unwrap(),
+        "json"
+    );
+    assert!(
+        files.next().is_none(),
+        "source recording must not be copied"
+    );
+    println!("PASS consent gating, user-driven enrollment and derived-only storage");
+    j.click(SharedString::from(format!("use-{id}")));
+    assert!(j.read(|s, _| s.page == Page::Studio && s.current_voice() == id));
+    assert_eq!(Preferences::read(&data).voice, id);
+    drop(j);
+
+    let mut j = Journey::open_instance(false);
+    assert!(j.read(|s, _| s.current_voice() == id));
+    j.text(|s| &s.text, "Đây là câu mới dùng giọng thử nghiệm.");
+    j.generate("generate", 1);
+    let take_file = j.read(|s, _| {
+        let take = s.selected.as_ref().unwrap();
+        assert_eq!(take.voice, id);
+        s.store.as_ref().unwrap().wav(take)
+    });
+    let mut speech = hound::WavReader::open(&take_file).unwrap();
+    assert_eq!(speech.spec().sample_rate, 48000);
+    assert!(speech.duration() >= 12_000);
+    assert!(
+        speech
+            .samples::<i16>()
+            .any(|sample| sample.unwrap().unsigned_abs() > 100)
+    );
+    println!(
+        "PASS restored selection after restart and generated a new non-silent 48 kHz sentence"
+    );
+    j.visit(Page::Clone);
+    j.click(SharedString::from(format!("delete-{id}")));
+    j.app.simulate_prompt_answer("Cancel");
+    j.until(
+        || j.read(|s, _| !s.busy),
+        "delete cancellation not processed",
+    );
+    assert!(custom_voices::load(&data, &id).is_ok());
+    j.click(SharedString::from(format!("delete-{id}")));
+    j.app.simulate_prompt_answer("Delete voice");
+    j.until(
+        || j.read(|s, _| !s.busy && s.custom_voices.is_empty()),
+        "delete not processed",
+    );
+    assert!(custom_voices::load(&data, &id).is_err());
+    assert!(take_file.is_file() && reference.is_file());
+    assert_ne!(Preferences::read(&data).voice, id);
+    println!("PASS confirmed deletion is scoped to pack and falls back to a preset");
 }

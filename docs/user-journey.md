@@ -6,7 +6,7 @@ Run `bash scripts/test-user-journey.sh` from a Linux checkout with the normal Ru
 | --- | --- | --- |
 | Settings / Setup | Open from first run, switch to English and Dark, and verify both persist after restart. | Fresh download, pause, resume, pack setup/removal on a physical machine. |
 | Text to Speech | Cancel file open without changing the editor; import TXT; select a preset; verify fixed Turbo speed and change/reset Kokoro speed; generate and export WAV and MP3. | Audible playback or preview quality through speakers. |
-| Custom Voices | Open the screen and follow its shortcut back to presets. | **Cloning in the app is not implemented.** A separate guarded Linux Turbo core probe enrolled a synthetic recording, saved and reloaded the derived pack, spoke a different phrase, and rejected silence. This is not a Desktop feature pass. |
+| Custom Voices | In a separate guarded Linux run, canceled file selection, opened a synthetic reference WAV, checked rights gating, enrolled and used the voice, reopened Vie, synthesized a new sentence, and canceled then confirmed deletion. | Real platform chooser, audible quality on hardware, and macOS/Windows are unverified. |
 | Batch | Import a two-item TXT script, enable captions, generate both items, and save a WAV/SRT ZIP with all four files. | Pause and resume of a long job under load. |
 | Dialogue | Type one turn, add a speaker, type their turn, generate joined audio, and save WAV. | Listening quality and exact voice matching on hardware. |
 | Subtitles & Dubbing | Choose a local MP4, import SRT, generate speech, export adjusted SRT and dubbed MP4. | Live video playback, longer clips, and OS-specific file choosers. |

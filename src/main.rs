@@ -5,9 +5,11 @@ mod audio_export_view;
 mod audition;
 mod backend;
 mod batch;
+mod clone_view;
 mod compose;
 mod compose_project;
 mod compose_view;
+mod custom_voices;
 mod dialogue;
 mod dialogue_view;
 mod dictionary;
@@ -151,6 +153,14 @@ struct Studio {
     batch_total: usize,
     engine: Engine,
     voice: &'static str,
+    selected_clone: Option<String>,
+    custom_voices: Vec<custom_voices::Voice>,
+    clone_source: Option<PathBuf>,
+    clone_name: Entity<InputState>,
+    clone_choosing: bool,
+    clone_enrolling: bool,
+    clone_consent: bool,
+    clone_denoise: bool,
     voice_query: Entity<InputState>,
     voice_filter: voice_catalog::VoiceFilter,
     inline_voice_page: Option<Page>,
@@ -260,6 +270,20 @@ impl Studio {
             .as_ref()
             .map(|store| Preferences::read(store.root()))
             .unwrap_or_default();
+        let custom_voices = store
+            .as_ref()
+            .and_then(|store| custom_voices::list(store.root()).ok())
+            .unwrap_or_default();
+        let selected_clone = (prefs.engine == Engine::Turbo
+            && custom_voices.iter().any(|voice| voice.id == prefs.voice))
+        .then(|| prefs.voice.clone());
+        let clone_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Tên giọng / Voice name"));
+        _subscriptions.push(
+            cx.subscribe_in(&clone_name, window, |_, _, _: &InputEvent, _, cx| {
+                cx.notify()
+            }),
+        );
         appearance::apply(prefs.appearance, window, cx);
         _subscriptions.push(cx.observe_window_appearance(window, |s, window, cx| {
             if s.appearance == Appearance::System {
@@ -305,6 +329,14 @@ impl Studio {
             batch_total: 0,
             engine: prefs.engine,
             voice: voice_catalog::voice_for_language(prefs.engine, prefs.voice(), prefs.language()),
+            selected_clone,
+            custom_voices,
+            clone_source: None,
+            clone_name,
+            clone_choosing: false,
+            clone_enrolling: false,
+            clone_consent: false,
+            clone_denoise: false,
             voice_query,
             voice_filter: voice_catalog::VoiceFilter::All,
             inline_voice_page: None,
@@ -347,6 +379,7 @@ impl Studio {
             self.dialogue_voices.clear();
             self.dialogue_picker = None;
             self.voice = engine.default_voice();
+            self.selected_clone = None;
             self.language = engine.default_language();
             self.speed = 100;
             self.message = None;
@@ -363,7 +396,7 @@ impl Studio {
             english: self.english,
             appearance: self.appearance,
             engine: self.engine,
-            voice: self.voice.into(),
+            voice: self.current_voice().to_owned(),
             language: self.language.into(),
             speed: self.speed,
         };
@@ -455,7 +488,7 @@ impl Studio {
         self.audition.stop();
         let request = Request {
             engine: self.engine,
-            voice: self.voice.into(),
+            voice: self.current_voice().to_owned(),
             language: Some(self.language.into()),
             speed: self.speed as f32 / 100.0,
             text: text.to_owned(),
@@ -502,7 +535,7 @@ impl Studio {
         batch::Snapshot {
             text: self.batch_text.read(cx).value().into(),
             engine: self.engine,
-            voice: self.voice,
+            voice: self.current_voice().to_owned(),
             language: self.language,
             speed: self.speed,
             captions: self.batch_captions,
@@ -523,7 +556,7 @@ impl Studio {
         }
         let (engine, voice, language, speed, captions) = (
             snapshot.engine,
-            snapshot.voice,
+            snapshot.voice.clone(),
             snapshot.language,
             snapshot.speed as f32 / 100.0,
             snapshot.captions,
@@ -555,7 +588,7 @@ impl Studio {
                 }
                 let request = Request {
                     engine,
-                    voice: voice.into(),
+                    voice: voice.clone(),
                     language: Some(language.into()),
                     speed,
                     text: item.text,
@@ -717,7 +750,7 @@ impl Studio {
         let same = self.batch_snapshot.as_ref().is_some_and(|p| {
             p.text == value.as_str()
                 && p.engine == self.engine
-                && p.voice == self.voice
+                && p.voice == self.current_voice()
                 && p.language == self.language
                 && p.speed == self.speed
                 && p.captions == self.batch_captions
@@ -1087,7 +1120,7 @@ impl Render for Studio {
             Page::History => self.history(wide, cx).into_any_element(),
             Page::Setup => self.setup(wide, cx).into_any_element(),
             Page::About => self.about(cx).into_any_element(),
-            Page::Clone => self.clone_info(cx).into_any_element(),
+            Page::Clone => self.clone_info(wide, cx).into_any_element(),
         };
         let generate =
             (self.page == Page::Studio && !generate_in_panel).then(|| self.generate_button(cx));

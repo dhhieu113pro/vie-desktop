@@ -218,6 +218,12 @@ enum WorkerMessage {
     SlideVideo(Box<SlideVideoJob>),
     Generate(Job),
     Audition(AuditionJob),
+    Enroll {
+        path: PathBuf,
+        name: String,
+        denoise: bool,
+        response: oneshot::Sender<Result<crate::custom_voices::Voice>>,
+    },
     Evict(oneshot::Sender<()>),
 }
 
@@ -296,6 +302,24 @@ impl StudioWorker {
                             let _ = job.result.send(outcome);
                             continue;
                         }
+                        WorkerMessage::Enroll {
+                            path,
+                            name,
+                            denoise,
+                            response,
+                        } => {
+                            let result = (|| -> Result<_> {
+                                if backend.is_none() {
+                                    backend = Some(Backend::from_env()?);
+                                }
+                                backend
+                                    .as_mut()
+                                    .expect("backend initialized")
+                                    .enroll_turbo(&path, &name, denoise)
+                            })();
+                            let _ = response.send(result);
+                            continue;
+                        }
                         WorkerMessage::Evict(done) => {
                             backend = None;
                             let _ = done.send(());
@@ -361,6 +385,24 @@ impl StudioWorker {
                 }
             })?;
         Ok(Self(tx))
+    }
+
+    pub fn enroll(
+        &self,
+        path: PathBuf,
+        name: String,
+        denoise: bool,
+    ) -> Result<oneshot::Receiver<Result<crate::custom_voices::Voice>>> {
+        let (response, result) = oneshot::channel();
+        self.0
+            .send(WorkerMessage::Enroll {
+                path,
+                name,
+                denoise,
+                response,
+            })
+            .map_err(|_| anyhow!("The synthesis worker stopped"))?;
+        Ok(result)
     }
 
     pub fn audition(

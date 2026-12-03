@@ -302,12 +302,7 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let open = self.inline_voice_page == Some(page);
-        let voice = self
-            .engine
-            .voices()
-            .iter()
-            .find(|voice| voice.id == self.voice)
-            .map_or(self.voice, |voice| voice.label);
+        let voice = self.current_voice_label();
         v_flex()
             .gap_2()
             .child(
@@ -418,13 +413,19 @@ impl Studio {
             self.voice_filter,
             query.as_ref(),
         );
-        let count = matching.len();
-        let selected = self
-            .engine
-            .voices()
+        let custom = self
+            .custom_voices
             .iter()
-            .find(|voice| voice.id == self.voice)
-            .map(|voice| voice_catalog::row(self.engine, voice));
+            .filter(|voice| {
+                self.engine == Engine::Turbo
+                    && self.voice_filter == VoiceFilter::All
+                    && voice
+                        .name
+                        .to_lowercase()
+                        .contains(&query.trim().to_lowercase())
+            })
+            .collect::<Vec<_>>();
+        let count = matching.len() + custom.len();
         let mut filter_bar = h_flex().gap_1().p_1().bg(accent).rounded_md();
         for (index, filter) in VoiceFilter::ALL.into_iter().enumerate() {
             let button = Button::new(("voice-filter", index))
@@ -461,9 +462,24 @@ impl Studio {
                 "No matching voices. Try another filter or search.",
             )));
         }
+        for voice in custom {
+            let id = voice.id.clone();
+            let chosen = self.current_voice() == id;
+            let row = Button::new(SharedString::from(format!("voice-row-{id}")))
+                .label(format!(
+                    "{} · {}",
+                    voice.name,
+                    self.tr("Tùy chỉnh", "Custom")
+                ))
+                .disabled(self.busy)
+                .toggled(chosen)
+                .w_full()
+                .on_click(cx.listener(move |s, _, window, cx| s.select_clone(&id, window, cx)));
+            rows = rows.child(if chosen { row.primary() } else { row.ghost() });
+        }
         for voice in matching {
             let id = voice.voice.id;
-            let chosen = self.voice == id;
+            let chosen = self.current_voice() == id;
             let title_color = if chosen { primary_fg } else { foreground };
             let detail = voice.detail(self.engine, self.language, self.english);
             let mut title = h_flex()
@@ -524,6 +540,7 @@ impl Studio {
                         return;
                     }
                     s.voice = id;
+                    s.selected_clone = None;
                     s.save_preferences();
                     cx.notify();
                 }));
@@ -591,13 +608,11 @@ impl Studio {
             )
             .child(filter_bar)
             .child(rows)
-            .children(selected.map(|row| {
-                div().text_xs().text_color(muted).truncate().child(format!(
-                    "{} {}",
-                    self.tr("Đã chọn:", "Selected:"),
-                    row.voice.label
-                ))
-            }))
+            .child(div().text_xs().text_color(muted).truncate().child(format!(
+                "{} {}",
+                self.tr("Đã chọn:", "Selected:"),
+                self.current_voice_label()
+            )))
             .child(self.speed_options(cx))
             .when(generate, |this| {
                 this.child(self.generate_button(cx).w_full())

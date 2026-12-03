@@ -11,7 +11,7 @@ Reference: the React `cit-ui` bundled by the legacy Tauri build at `vieneu-rs@8b
 | Dialogue | Side-by-side script and speaker assignments with controls for turn spacing and generation; stacks at compact widths. |
 | Document reader | Local file and section navigation beside extracted text, copy, voice settings, generation, and edit-in-Studio. |
 | Batch | Script and voice controls beside the ordered file queue and ZIP exports. |
-| Custom voices | Informational screen. Voice enrollment and cloning have not been ported. Presets remain available in Studio. |
+| Custom voices | VieNeu Turbo WAV enrollment with explicit rights confirmation, a saved-voice list, Studio selection and confirmed deletion. |
 | Compose | Scene editing and ordering beside a local still preview, voice controls, and MP4 export. |
 | Pronunciation | Editable rule rows with match-case, CSV import/export and editing, validation, and explicit Save. |
 | History | Searchable take list beside a detail panel with restore and confirmed deletion. |

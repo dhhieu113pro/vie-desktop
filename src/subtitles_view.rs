@@ -178,7 +178,7 @@ impl Studio {
         };
         let request = Request {
             engine: self.engine,
-            voice: self.voice.into(),
+            voice: self.current_voice().to_owned(),
             language: Some(self.language.into()),
             speed: self.speed as f32 / 100.0,
             text: first.text.clone(),

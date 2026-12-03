@@ -539,11 +539,13 @@ impl Request {
         if self.text.trim().is_empty() {
             bail!("Enter some text to generate audio.");
         }
-        if !self
-            .engine
-            .voices()
-            .iter()
-            .any(|voice| voice.id == self.voice)
+        let custom = self.engine == Engine::Turbo && crate::custom_voices::is_id(&self.voice);
+        if !custom
+            && !self
+                .engine
+                .voices()
+                .iter()
+                .any(|voice| voice.id == self.voice)
         {
             bail!("Choose a preset voice for {}.", self.engine.label());
         }
@@ -616,6 +618,7 @@ fn local_runtime() -> Result<OrtEnv> {
 
 pub struct Backend {
     roots: crate::models::Roots,
+    data_root: PathBuf,
     loaded_root: Option<PathBuf>,
     // Cache only the currently selected model to cap process memory usage.
     loaded: Option<LoadedEngine>,
@@ -626,9 +629,40 @@ impl Backend {
         let data = crate::studio::TakeStore::open()?;
         Ok(Self {
             roots: crate::models::Roots::from_env(data.root().to_owned())?,
+            data_root: data.root().to_owned(),
             loaded_root: None,
             loaded: None,
         })
+    }
+
+    pub fn enroll_turbo(
+        &mut self,
+        reference: &std::path::Path,
+        name: &str,
+        denoise: bool,
+    ) -> Result<crate::custom_voices::Voice> {
+        let (source, models) = self.roots.resolve(Engine::Turbo);
+        if source == crate::models::Source::Missing {
+            bail!("Install VieNeu Turbo in Setup before creating a custom voice.");
+        }
+        let (audio, sample_rate) = crate::custom_voices::read_reference(reference)?;
+        let pack = if self.loaded_root.as_ref() == Some(&models)
+            && let Some(LoadedEngine::Turbo(engine)) = &self.loaded
+        {
+            engine.enroll(&audio, sample_rate, denoise)
+        } else {
+            self.loaded = None;
+            self.loaded_root = None;
+            let ort = local_runtime()?;
+            let inventory = vieneu::Inventory::from_models_dir(&models.join("vieneu_turbo"))
+                .map_err(anyhow::Error::msg)?;
+            let mut assets = vieneu::enroll::load_assets(&inventory, &ort)
+                .map_err(anyhow::Error::msg)
+                .context("Load Turbo enrollment models")?;
+            vieneu::enroll::enroll_clip(&inventory, &mut assets, &audio, sample_rate, denoise)
+        }
+        .map_err(anyhow::Error::msg)?;
+        crate::custom_voices::save(&self.data_root, name, pack)
     }
 
     pub fn synthesize(&mut self, request: Request) -> Result<Artifact> {
@@ -676,9 +710,13 @@ impl Backend {
         let voice = request.voice.as_str();
         let (pcm, sample_rate) = match self.loaded.as_mut() {
             Some(LoadedEngine::Turbo(engine)) => {
-                let (pcm, _frames) = engine
-                    .synthesize(text, voice, &models_root)
-                    .map_err(anyhow::Error::msg)?;
+                let (pcm, _frames) = if crate::custom_voices::is_id(voice) {
+                    let pack = crate::custom_voices::load(&self.data_root, voice)?;
+                    engine.synthesize_pack(text, pack)
+                } else {
+                    engine.synthesize(text, voice, &models_root)
+                }
+                .map_err(anyhow::Error::msg)?;
                 (pcm, vieneu::engine::EngineKind::Turbo.sample_rate())
             }
             Some(LoadedEngine::Kokoro(engine)) => (

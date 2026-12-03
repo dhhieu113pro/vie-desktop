@@ -12,7 +12,7 @@ use anyhow::{Result, ensure};
 pub struct Snapshot {
     pub text: String,
     pub engine: crate::backend::Engine,
-    pub voice: &'static str,
+    pub voice: String,
     pub language: &'static str,
     pub speed: i32,
     pub captions: bool,

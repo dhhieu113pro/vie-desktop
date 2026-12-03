@@ -605,7 +605,7 @@ impl Studio {
             return;
         }
         let engine = self.engine;
-        let voice = self.voice.to_owned();
+        let voice = self.current_voice().to_owned();
         let language = Some(self.language.to_owned());
         let speed = self.speed as f32 / 100.;
         let request = Request {
