@@ -29,6 +29,8 @@ pub struct Take {
     pub excerpt: String,
     pub engine: String,
     pub voice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_name: Option<String>,
     pub duration: f64,
     #[serde(default)]
     pub has_subtitles: bool,
@@ -128,6 +130,9 @@ impl TakeStore {
                 .collect(),
             engine: request.engine.label().into(),
             voice: request.voice.clone(),
+            voice_name: (request.engine == crate::backend::Engine::Turbo)
+                .then(|| crate::custom_voices::display_name(&self.root, &request.voice).ok())
+                .flatten(),
             duration: artifact.duration_seconds,
             has_subtitles: srt.is_some(),
             source: Some(source),
@@ -590,6 +595,14 @@ mod tests {
         fs::write(temp.path().join("invalid.json"), b"not json").unwrap();
         assert_eq!(store.load().unwrap(), vec![take.clone()]);
         assert_eq!(take.excerpt, "Xin chào");
+        assert!(take.voice_name.is_none());
+        let metadata = fs::read_to_string(store.path(&take.id, "json")).unwrap();
+        assert!(
+            !metadata.contains("\"voice_name\""),
+            "presets keep the old schema"
+        );
+        let reloaded: Take = serde_json::from_str(&metadata).unwrap();
+        assert_eq!(reloaded.voice, "af_heart");
         assert_eq!(fs::read(store.wav(&take)).unwrap(), [1, 2, 3]);
         assert_eq!(
             fs::read_to_string(store.original_path(&take)).unwrap(),

@@ -147,6 +147,10 @@ pub fn save(root: &Path, label: &str, pack: VoicePack) -> Result<Voice> {
     Ok(Voice { id, name: label })
 }
 
+pub fn display_name(root: &Path, id: &str) -> Result<String> {
+    Ok(read(&path(root, id)?)?.name)
+}
+
 pub fn load(root: &Path, id: &str) -> Result<VoicePack> {
     let file = path(root, id)?;
     let pack = read(&file)

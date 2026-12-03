@@ -13,10 +13,26 @@ impl Studio {
         let mut count = 0;
         let mut selected = None;
         for (i, take) in self.takes.iter().enumerate() {
+            // A new take owns its label; older takes can still use a voice that is present.
+            let voice_label = take
+                .voice_name
+                .as_deref()
+                .or_else(|| {
+                    self.custom_voices
+                        .iter()
+                        .find(|voice| voice.id == take.voice)
+                        .map(|voice| voice.name.as_str())
+                })
+                .unwrap_or(&take.voice);
             if !query.is_empty()
-                && ![&take.excerpt, &take.voice, &take.engine]
-                    .iter()
-                    .any(|value| value.to_lowercase().contains(&query))
+                && ![
+                    take.excerpt.as_str(),
+                    voice_label,
+                    &take.voice,
+                    &take.engine,
+                ]
+                .iter()
+                .any(|value| value.to_lowercase().contains(&query))
             {
                 continue;
             }
@@ -26,7 +42,7 @@ impl Studio {
                 .as_ref()
                 .is_some_and(|selection| selection.id == take.id);
             if active {
-                selected = Some((i, take));
+                selected = Some((i, take, voice_label));
             }
             let entry = take.clone();
             let mut row = Button::new(("take", i))
@@ -60,14 +76,14 @@ impl Studio {
                     }),
             );
         }
-        let details = if let Some((i, take)) = selected {
+        let details = if let Some((i, take, voice_label)) = selected {
             let (restore, delete) = (take.clone(), take.clone());
             v_flex()
                 .gap_3()
                 .child(div().font_semibold().child(take.excerpt.clone()))
                 .child(div().text_sm().text_color(muted).child(format!(
                     "{} · {} · {:.1} s",
-                    take.engine, take.voice, take.duration
+                    take.engine, voice_label, take.duration
                 )))
                 .child(div().text_sm().text_color(muted).child(self.tr(
                     "Dùng thanh phát bên dưới để nghe hoặc xuất tệp.",

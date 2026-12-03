@@ -413,7 +413,8 @@ fn offline_custom_voice_journey() {
     j.open("clone-reference", None);
     assert!(j.read(|s, _| s.clone_source.is_none()));
     j.open("clone-reference", Some(&reference));
-    j.text(|s| &s.clone_name, "Synthetic QA voice");
+    const VOICE_NAME: &str = "Synthetic QA voice";
+    j.text(|s| &s.clone_name, VOICE_NAME);
     j.app
         .update_window(j.window, |_, window, cx| {
             window.render_frame(cx);
@@ -451,6 +452,7 @@ fn offline_custom_voice_journey() {
     let take_file = j.read(|s, _| {
         let take = s.selected.as_ref().unwrap();
         assert_eq!(take.voice, id);
+        assert_eq!(take.voice_name.as_deref(), Some(VOICE_NAME));
         s.store.as_ref().unwrap().wav(take)
     });
     let mut speech = hound::WavReader::open(&take_file).unwrap();
@@ -464,6 +466,9 @@ fn offline_custom_voice_journey() {
     println!(
         "PASS restored selection after restart and generated a new non-silent 48 kHz sentence"
     );
+    j.visit(Page::History);
+    j.text(|s| &s.history_query, "synthetic qa VOICE");
+    j.click(("take", 0usize)); // The name is not in the script, engine, or voice ID.
     j.visit(Page::Clone);
     j.click(SharedString::from(format!("delete-{id}")));
     j.app.simulate_prompt_answer("Cancel");
@@ -482,4 +487,17 @@ fn offline_custom_voice_journey() {
     assert!(take_file.is_file() && reference.is_file());
     assert_ne!(Preferences::read(&data).voice, id);
     println!("PASS confirmed deletion is scoped to pack and falls back to a preset");
+    drop(j);
+
+    let mut j = Journey::open_instance(false);
+    assert!(j.read(|s, _| s.custom_voices.is_empty() && s.takes.len() == 1));
+    j.visit(Page::History);
+    j.text(|s| &s.history_query, "synthetic qa VOICE");
+    j.click(("take", 0usize));
+    assert!(j.read(|s, _| {
+        s.selected
+            .as_ref()
+            .is_some_and(|take| take.voice == id && take.voice_name.as_deref() == Some(VOICE_NAME))
+    }));
+    println!("PASS History finds the retained take by name after voice deletion and restart");
 }
