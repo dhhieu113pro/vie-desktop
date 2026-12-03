@@ -4,6 +4,24 @@ Native GPUI port of Voice Studio. The app calls the pinned Vie Rust core in-proc
 
 The first vertical slice is **Studio → Generate → Play / Export WAV**, with engine-aware controls, TXT import, saved preferences, and local take history. Batch Studio accepts pasted text or TXT with the old `[P1]` markers and exports ordered WAV or MP3 archives with optional matching sentence-timed SRT files. MP3 ZIP needs FFmpeg with `libmp3lame`; either archive can be cancelled and the original takes are kept. Within the session, Resume / retry skips completed items when the script and voice settings are unchanged. Dialogue Studio accepts legacy `Name:` or `[Name]:` scripts, can insert the next speaker marker, assigns voices per speaker, and joins turns into one WAV with adjustable pauses. Indent a line with a colon to keep it in the current turn. Subtitle dubbing accepts SRT and WebVTT, retains timing where possible, and saves the generated WAV and adjusted SRT. The selected subtitle take can also replace the audio of a local MP4 or MOV and export a new MP4 with selectable adjusted captions. The pronunciation dictionary accepts the old CSV format and applies saved rules to local synthesis. Documents imports text PDFs, DOCX, and UTF-8 TXT locally, with page or section navigation and speech. Scanned PDFs need OCR beforehand; convert legacy Word .doc to .docx first. Lecture Studio supports local slide drafts, simple document outlines, editable titles and narration, portable project JSON, HTML slides, narration WAV, and narrated 16:9 MP4 with visible titles and bullets. Lecture does not use AI outline providers or render legacy slide templates. Compose supports ordered scenes, title cards and optional local JPG/PNG/WebP stills, local narration, and landscape or portrait MP4 export. The interface supports Vietnamese and English. The monochrome theme control cycles System, Light, and Dark, and saves your choice. See [the migration plan](docs/port-plan.md) and [acceptance checklist](docs/acceptance.md) for remaining work and verification.
 
+## Screenshots
+
+Captured from the native GPUI app on Linux using sample projects and text. Click any screenshot to see it full size.
+
+### Voice Studio
+
+[![Voice Studio in light mode with the script editor and Vietnamese voice picker](docs/screenshots/studio.webp)](docs/screenshots/studio.webp)
+
+### Subtitles and video dubbing
+
+[![Subtitle dubbing in light mode with editable cues and video export controls](docs/screenshots/subtitles.webp)](docs/screenshots/subtitles.webp)
+
+### Dialogue and document reader
+
+| Dialogue Studio | Document reader |
+| --- | --- |
+| [![Dialogue Studio in Vietnamese dark mode with a marked script and speaker voices](docs/screenshots/dialogue.webp)](docs/screenshots/dialogue.webp) | [![Document reader in Vietnamese dark mode showing the second section of a sample text file](docs/screenshots/documents.webp)](docs/screenshots/documents.webp) |
+
 ## Run from source
 
 Building requires a current stable Rust toolchain, Git access to the private `dhhieu113pro/vie` repo, and the [GPUI Kit platform prerequisites](https://github.com/longbridge/gpui-kit/tree/57db94a3eaa74709237dfb37c61e764759b1906e). The desktop client also needs SoXR and a working audio output device.
