@@ -3,6 +3,9 @@ const DISABLE_TELEMETRY: &str = "ORT_DISABLE_TELEMETRY";
 /// Apply Microsoft's startup switch before any ONNX Runtime library is loaded.
 /// The session-level opt-out remains in place as defense in depth.
 pub fn before_runtime() -> std::io::Result<()> {
+    #[cfg(windows)]
+    set_bundled_windows_runtime()?;
+
     if std::env::var_os(DISABLE_TELEMETRY).as_deref() == Some(std::ffi::OsStr::new("1")) {
         return Ok(());
     }
@@ -35,4 +38,26 @@ pub fn before_runtime() -> std::io::Result<()> {
         std::io::ErrorKind::Unsupported,
         "Cannot configure ONNX Runtime privacy on this platform",
     ))
+}
+
+#[cfg(windows)]
+fn set_bundled_windows_runtime() -> std::io::Result<()> {
+    // Resolve the installed MSIX payload without depending on Start's working
+    // directory or on a user configuring DLL paths. Preserve explicit overrides.
+    let exe = std::env::current_exe()?;
+    if let Some(root) = exe.parent() {
+        let runtime = root.join("runtime");
+        for (key, file) in [
+            ("ORT_DYLIB_PATH", "onnxruntime.dll"),
+            ("SEA_G2P_LIB", "sea_g2p_rs.dll"),
+        ] {
+            let path = runtime.join(file);
+            if std::env::var_os(key).is_none() && path.is_file() {
+                // SAFETY: Windows environment mutation is thread-safe, and
+                // this runs before either runtime is initialized.
+                unsafe { std::env::set_var(key, path) };
+            }
+        }
+    }
+    Ok(())
 }

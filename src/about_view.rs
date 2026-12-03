@@ -4,7 +4,7 @@ impl Studio {
     pub(super) fn about(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         v_flex()
             .gap_4()
-            .child(div().text_2xl().font_semibold().child("Vie Studio"))
+            .child(div().text_2xl().font_semibold().child(APP_NAME))
             .child(div().text_sm().child(self.tr("Phòng thu giọng đọc ngoại tuyến", "Offline Voice Studio")))
             .child(div().text_sm().child(format!("{} {}", self.tr("Phiên bản", "Version"), env!("CARGO_PKG_VERSION"))))
             .child(div().text_sm().child(self.tr(

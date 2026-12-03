@@ -1,3 +1,5 @@
+const APP_NAME: &str = "Vie Voices";
+
 mod about_view;
 mod appearance;
 mod audio_export;
@@ -1204,7 +1206,7 @@ impl Render for Studio {
                     .child(
                         h_flex()
                             .gap_3()
-                            .child(div().text_lg().font_semibold().child("Vie Studio"))
+                            .child(div().text_lg().font_semibold().child(APP_NAME))
                             .when(wide, |row| {
                                 row.child(div().text_xs().text_color(muted).child(
                                     self.tr("GIỌNG ĐỌC NGOẠI TUYẾN", "OFFLINE VOICE STUDIO"),
@@ -1370,7 +1372,7 @@ fn main() -> Result<()> {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(980.), px(760.)), cx)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Vie Studio".into()),
+                    title: Some(APP_NAME.into()),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(580.), px(420.))),
@@ -1393,7 +1395,7 @@ fn main() -> Result<()> {
                     studio
                 })
             })
-            .expect("Could not open Vie Studio");
+            .expect("Could not open Vie Voices");
         });
     Ok(())
 }

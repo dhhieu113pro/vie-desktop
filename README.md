@@ -1,4 +1,4 @@
-# Vie Desktop
+# Vie Voices
 
 Native GPUI port of Voice Studio. The app calls the pinned Vie Rust core in-process, without Tauri, a webview, a loopback server, or a cloud synthesis service.
 
@@ -23,6 +23,10 @@ Captured from the native GPUI app on Linux using sample projects and text. Click
 | Dialogue Studio | Document reader |
 | --- | --- |
 | [![Dialogue Studio in Vietnamese dark mode with a marked script and speaker voices](docs/screenshots/dialogue.webp)](docs/screenshots/dialogue.webp) | [![Document reader in Vietnamese dark mode showing the second section of a sample text file](docs/screenshots/documents.webp)](docs/screenshots/documents.webp) |
+
+## Windows MSIX
+
+See the [Microsoft Store build and validation guide](docs/windows-msix.md) to create a Windows x64 MSIX for Vie Voices.
 
 ## Run from source
 
