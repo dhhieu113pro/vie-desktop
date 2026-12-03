@@ -21,6 +21,7 @@ mod media;
 mod models;
 mod models_view;
 mod preferences;
+mod runtime_privacy;
 mod studio;
 mod subtitles;
 mod subtitles_view;
@@ -1271,6 +1272,7 @@ enum StartupProject {
 }
 
 fn main() -> Result<()> {
+    runtime_privacy::before_runtime()?;
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let open = match arguments.as_slice() {
         [flag, output] if flag == "--smoke" => return run_smoke(Engine::Kokoro, output.as_ref()),

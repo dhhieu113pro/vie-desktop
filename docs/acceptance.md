@@ -18,7 +18,7 @@ Normal Rust tests do not execute ONNX. With FFmpeg and ffprobe installed, `cargo
 
 ## Before replacing the Tauri build
 
-- Verify the matching pinned ONNX Runtime build has no unauthorized outbound telemetry. The desktop code disables platform telemetry before opening model sessions, but a runtime network warning during verification remains unresolved. Do not distribute a build as fully offline until this check passes.
+- Verify the runtime offline for each supported platform. Vie sets `ORT_DISABLE_TELEMETRY=1` before initialization and disables telemetry again before opening model sessions. The pinned Linux shared library passed a synthetic CPU inference and shutdown test with networking blocked. This alone does not certify full engine runs, other platforms, or a shipped package. See [offline runtime verification](offline-runtime.md).
 - Test a clean authenticated checkout and lockfile on each intended OS. Verify native open and save dialogs, audible playback, model install/removal, permissions, cancel and restart, and full-disk failure. Linux testing used a virtual display, not a physical sound device. macOS and Windows builds have not been verified.
 - Keep packaging and signing separate from the source port. Audit model, voice, runtime and codec redistribution terms before bundling dependencies.
 - Decide which legacy features are release requirements. Custom-voice enrollment, legacy visual templates and project management, transcription and translation, and cloud providers are not yet ported. The desktop app intentionally does not expose the old remote-access listener or updater.
