@@ -59,6 +59,24 @@ Select any completed take and choose **Export MP3** to save a compressed copy us
 
 For **Subtitles → Video dubbing**, generate a take from SRT/WebVTT (or select an existing subtitle take in History), then choose your source MP4/MOV and a new MP4 filename. Install FFmpeg and ffprobe on PATH. The export replaces the original audio, retains the source picture through the end, and holds the last frame if the narration runs longer. Audio/video and adjusted captions are fully local. Files over 4 GiB or 30 minutes, direct URL imports, transcription, and translation are not supported by this workflow.
 
+### macOS media exports
+
+For **Lecture** and **Compose** MP4s with text, use an FFmpeg build that includes `drawtext` with fontconfig. Homebrew’s [standard build](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/f/ffmpeg.rb) does not currently include it; [`ffmpeg-full`](https://formulae.brew.sh/formula/ffmpeg-full) does. It is keg-only, so installing it does not necessarily change which commands Vie finds.
+
+```sh
+brew install ffmpeg-full
+export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
+command -v ffmpeg
+command -v ffprobe
+ffmpeg -hide_banner -filters | grep -w drawtext
+ffmpeg -hide_banner -encoders | grep -E ' (libx264|aac|libmp3lame) '
+# Confirm drawtext and all three encoder names are listed.
+# Launch Vie from this same shell after setting up the native runtime above.
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo run
+```
+
+On Intel Macs, check Homebrew’s available builds or supply another build with the same capabilities. A terminal PATH check does not cover an app launched from Finder. See the [native export checklist](docs/acceptance.md#macos-media-export-smoke).
+
 ## Checks
 
 ```sh

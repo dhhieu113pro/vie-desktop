@@ -30,6 +30,15 @@ On Linux, the native workflow passed with the pinned Turbo engine under a verifi
 
 See [Turbo voice cloning](voice-cloning.md) for the workflow, limits and test separation.
 
+## macOS media export smoke
+
+Pending a native Mac run. Use the [README’s FFmpeg setup](../README.md#macos-media-exports), then record the Mac architecture, OS version, and paths and versions of the FFmpeg pair resolved by the launch environment. After verifying the local speech runtime for that Mac:
+
+1. In **Lecture**, render a short narrated slide with the title `Học Rust: quyền sở hữu` and an accented bullet. Open the exported MP4, inspect the glyphs, and listen for narration.
+2. In **Compose**, export a titled silent scene followed by a titled narrated scene. Check title legibility, scene order and that the narration plays to the end.
+3. Open the resulting files with `ffprobe` and verify H.264 video and AAC audio. Check a separate MP3 export if that workflow is in scope.
+4. Repeat using the normal app launch entry point if testing a package. Passing a Dubbing export alone does not validate text rendering: Dubbing can write selectable captions without using `drawtext`.
+
 ## Before replacing the Tauri build
 
 - Verify the runtime offline for each supported platform. Vie sets `ORT_DISABLE_TELEMETRY=1` before initialization and disables telemetry again before opening model sessions. With networking blocked, the pinned Linux library passed synthetic inference and the linked desktop executable passed all three real engine smokes. This does not certify other platforms or a shipped package. See [offline runtime verification](offline-runtime.md).
