@@ -196,9 +196,28 @@ struct SlideVideoJob {
     result: oneshot::Sender<Result<()>>,
 }
 
+struct AuditionJob {
+    request: Request,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    result: oneshot::Sender<Result<Vec<u8>>>,
+}
+
+fn render_audition(
+    request: Request,
+    cancel: &std::sync::atomic::AtomicBool,
+    synthesize: impl FnOnce(Request) -> Result<Artifact>,
+) -> Result<Vec<u8>> {
+    use std::sync::atomic::Ordering::Acquire;
+    anyhow::ensure!(!cancel.load(Acquire), "Voice preview cancelled");
+    let audio = synthesize(request)?;
+    anyhow::ensure!(!cancel.load(Acquire), "Voice preview cancelled");
+    Ok(audio.wav)
+}
+
 enum WorkerMessage {
     SlideVideo(Box<SlideVideoJob>),
     Generate(Job),
+    Audition(AuditionJob),
     Evict(oneshot::Sender<()>),
 }
 
@@ -215,6 +234,19 @@ impl StudioWorker {
                 while let Ok(message) = rx.recv() {
                     let job = match message {
                         WorkerMessage::Generate(job) => job,
+                        WorkerMessage::Audition(job) => {
+                            let outcome = render_audition(job.request, &job.cancel, |request| {
+                                if backend.is_none() {
+                                    backend = Some(Backend::from_env()?);
+                                }
+                                backend
+                                    .as_mut()
+                                    .expect("backend initialized")
+                                    .synthesize(request)
+                            });
+                            let _ = job.result.send(outcome);
+                            continue;
+                        }
                         WorkerMessage::SlideVideo(job) => {
                             let job = *job;
                             let outcome = (|| -> Result<()> {
@@ -319,6 +351,22 @@ impl StudioWorker {
         Ok(Self(tx))
     }
 
+    pub fn audition(
+        &self,
+        request: Request,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<oneshot::Receiver<Result<Vec<u8>>>> {
+        let (result, receiver) = oneshot::channel();
+        self.0
+            .send(WorkerMessage::Audition(AuditionJob {
+                request,
+                cancel,
+                result,
+            }))
+            .map_err(|_| anyhow!("The synthesis worker stopped"))?;
+        Ok(receiver)
+    }
+
     pub fn render(&self, request: Request) -> Result<oneshot::Receiver<Result<Take>>> {
         self.submit(request, Operation::Single)
     }
@@ -401,6 +449,63 @@ impl StudioWorker {
 mod tests {
     use super::*;
     use crate::backend::Engine;
+
+    #[test]
+    fn audition_with_sample_pcm_is_memory_only_and_cancellable() {
+        use rodio::Source as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cancelled = AtomicBool::new(false);
+        let request = Engine::Kokoro.smoke_request();
+        let mut wav = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(
+                &mut wav,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 24_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for sample in [250i16, -250, 900, -900] {
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        let fixture = Artifact {
+            wav: wav.into_inner(),
+            duration_seconds: 4.0 / 24_000.0,
+            sample_rate: 24_000,
+        };
+        let result = render_audition(request.clone(), &cancelled, |actual| {
+            assert_eq!(actual.voice, request.voice);
+            assert_eq!(actual.text, request.text);
+            Ok(fixture.clone())
+        })
+        .unwrap();
+        let mut decoded = crate::Playback::decode_wav(result).unwrap();
+        assert_eq!(decoded.channels(), 1);
+        assert_eq!(decoded.sample_rate(), 24_000);
+        assert!(decoded.next().unwrap() > 0.);
+        assert!(decoded.next().unwrap() < 0.);
+        assert_eq!(decoded.count(), 2);
+
+        assert!(
+            render_audition(request.clone(), &cancelled, |_| {
+                cancelled.store(true, Ordering::Release);
+                Ok(fixture)
+            })
+            .is_err()
+        );
+        assert!(
+            render_audition(request, &cancelled, |_| panic!(
+                "a cancelled job must not synthesize"
+            ))
+            .is_err()
+        );
+    }
 
     #[test]
     fn writes_reloads_and_ignores_incomplete_takes() {

@@ -91,6 +91,7 @@ impl Studio {
                         .accessibility_label(label)
                         .child(row)
                         .on_click(cx.listener(move |state, _, _, cx| {
+                            state.audition.stop();
                             state.page = page;
                             state.language_picker_open = false;
                             cx.notify();
@@ -150,6 +151,7 @@ impl Studio {
                 .label(self.tr("Quản lý bộ máy", "Manage engines"))
                 .on_click(cx.listener(|state, _, _, cx| {
                     state.engine_picker_open = false;
+                    state.audition.stop();
                     state.page = Page::Setup;
                     cx.notify();
                 })),
@@ -248,6 +250,7 @@ impl Studio {
                                     .icon(IconName::BookOpen)
                                     .label(self.tr("Từ điển phát âm", "Pronunciation dictionary"))
                                     .on_click(cx.listener(|state, _, _, cx| {
+                                        state.audition.stop();
                                         state.page = Page::Dictionary;
                                         cx.notify();
                                     })),
@@ -335,6 +338,9 @@ impl Studio {
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if s.busy {
                                 return;
+                            }
+                            if s.language != code {
+                                s.audition.stop();
                             }
                             s.language = code;
                             s.voice = voice_catalog::voice_for_language(s.engine, s.voice, code);
@@ -447,7 +453,8 @@ impl Studio {
                 )
                 .when(chosen, |this| this.child(Icon::new(IconName::Check)));
             let button = Button::new(SharedString::from(format!("voice-row-{id}")))
-                .w_full()
+                .flex_1()
+                .min_w_0()
                 .h(px(46.))
                 .disabled(self.busy)
                 .toggled(chosen)
@@ -461,11 +468,17 @@ impl Studio {
                     s.save_preferences();
                     cx.notify();
                 }));
-            rows = rows.child(if chosen {
-                button.primary()
-            } else {
-                button.ghost()
-            });
+            rows = rows.child(
+                h_flex()
+                    .gap_1()
+                    .w_full()
+                    .child(if chosen {
+                        button.primary()
+                    } else {
+                        button.ghost()
+                    })
+                    .child(self.audition_button(voice, cx)),
+            );
         }
         let mut panel = v_flex()
             .gap_3()

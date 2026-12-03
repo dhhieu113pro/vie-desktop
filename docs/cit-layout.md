@@ -4,8 +4,8 @@ The reference is the React `cit-ui` bundled by the old Tauri app at `vieneu-rs@8
 
 | CIT surface | Current native layout and next visual step |
 | --- | --- |
-| Shared shell | Grouped Create/Library/System navigation, top engine control, shared playback/export footer and neutral light/dark themes. Remaining: header command placement, space-efficient navigation on narrower windows, footer transport, and About. |
-| Text to speech | Script editor with TXT import and character count, right-side language/voice/speed/action controls, stacked controls on narrower windows. Remaining: playback timeline or waveform, advanced synthesis controls that the native backend actually supports, and local preset preview when supported. |
+| Shared shell | Grouped Create/Library/System navigation, top engine control, shared playback/export footer with cancellable voice audition and neutral light/dark themes. Remaining: header commands, space-efficient navigation on narrower windows, seek and waveform controls, and About. |
+| Text to speech | Script editor with TXT import and character count, right-side language/voice/speed/action controls, stacked controls on narrower windows, and per-preset local voice preview. Remaining: playback timeline or waveform and advanced synthesis controls that the native backend actually supports. |
 | Lecture | Local title, slides, bullets and narration with exports. Align with CIT’s slide navigation, slide workspace, and inspector. |
 | Video dubbing | Local video and subtitles/audio controls. Align with CIT’s media-first workspace and ordered source, cue, voice and export steps. |
 | Dialogue | Native marked script and per-speaker preset choices. Align speaker controls, script and per-turn progress with CIT; use the same preset catalog UI where practical. |
@@ -17,4 +17,4 @@ The reference is the React `cit-ui` bundled by the old Tauri app at `vieneu-rs@8
 | History | Native search and playback/export. Align list/detail and restore actions with CIT while preserving delete confirmation. |
 | Settings and About | Native engine Setup and header theme/language controls. Align settings groups, model cards and status; add informational About content separately. |
 
-The picker uses only the engine's existing preset IDs and compatible text languages, adds accent-insensitive search and gender filters, and preserves a valid voice on language changes. It does not download or synthesize previews when browsing the list. These steps are UI work, not evidence of inference or platform parity.
+The picker uses only the engine's existing preset IDs and compatible text languages, adds accent-insensitive search and gender filters, and preserves a valid voice on language changes. Browsing does not download or synthesize anything. Explicit preview generates a short localized sample at 1× in memory on the regular offline worker, without writing History or changing the script or current preset. Stop suppresses playback immediately; an already-running local inference call cannot be interrupted. Physical speaker output still needs device verification. These steps are UI work, not evidence of inference or platform parity.

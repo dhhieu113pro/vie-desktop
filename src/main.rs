@@ -1,6 +1,7 @@
 mod appearance;
 mod audio_export;
 mod audio_export_view;
+mod audition;
 mod backend;
 mod batch;
 mod compose;
@@ -31,6 +32,7 @@ mod voice_catalog;
 
 use std::{
     fs::File,
+    io::Cursor,
     path::PathBuf,
     sync::{
         Arc,
@@ -78,9 +80,24 @@ struct Playback {
 
 impl Playback {
     fn open(path: PathBuf) -> Result<Self> {
+        Self::with_source(Decoder::try_from(File::open(path)?)?, false)
+    }
+
+    fn from_wav(wav: Vec<u8>) -> Result<Self> {
+        Self::with_source(Self::decode_wav(wav)?, true)
+    }
+
+    fn decode_wav(wav: Vec<u8>) -> Result<Decoder<Cursor<Vec<u8>>>> {
+        Ok(Decoder::try_from(Cursor::new(wav))?)
+    }
+
+    fn with_source(source: impl rodio::Source + Send + 'static, paused: bool) -> Result<Self> {
         let stream = OutputStreamBuilder::open_default_stream()?;
         let sink = Sink::connect_new(stream.mixer());
-        sink.append(Decoder::try_from(File::open(path)?)?);
+        if paused {
+            sink.pause();
+        }
+        sink.append(source);
         Ok(Self {
             sink,
             _stream: stream,
@@ -134,6 +151,7 @@ struct Studio {
     deleting: bool,
     selected: Option<Take>,
     playback: Option<Playback>,
+    audition: audition::Audition,
     busy: bool,
     message: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -271,6 +289,7 @@ impl Studio {
             deleting: false,
             selected: None,
             playback: None,
+            audition: audition::Audition::default(),
             busy: false,
             message,
             _subscriptions,
@@ -287,6 +306,7 @@ impl Studio {
         }
         self.engine_picker_open = false;
         if self.engine != engine {
+            self.audition.stop();
             self.language_picker_open = false;
             self.voice_filter = voice_catalog::VoiceFilter::All;
             self.voice_query
@@ -400,6 +420,7 @@ impl Studio {
         if self.busy || text.is_empty() || self.store.is_none() {
             return;
         }
+        self.audition.stop();
         let request = Request {
             engine: self.engine,
             voice: self.voice.into(),
@@ -777,6 +798,11 @@ impl Studio {
     }
 
     fn play(&mut self, cx: &mut Context<Self>) {
+        if self.audition.active() {
+            self.audition.stop();
+            cx.notify();
+            return;
+        }
         if let Some(playback) = self.playback.as_ref().filter(|p| !p.sink.empty()) {
             if playback.sink.is_paused() {
                 playback.sink.play();
@@ -907,7 +933,9 @@ impl Render for Studio {
         let (play_label, detail) = {
             let p = self.playback.as_ref();
             let playing = p.is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
-            let label = if playing {
+            let label = if self.audition.active() {
+                self.tr("Dừng giọng mẫu", "Stop preview")
+            } else if playing {
                 self.tr("Tạm dừng", "Pause")
             } else {
                 self.tr("Phát", "Play")
@@ -917,7 +945,7 @@ impl Render for Studio {
                 .as_ref()
                 .map(|take| format!("{} · {:.1} s", take.engine, take.duration))
                 .unwrap_or_else(|| self.tr("Chưa chọn bản thu", "No take selected").into());
-            (label, detail)
+            (label, self.audition_detail().unwrap_or(detail))
         };
         let body = match self.page {
             Page::Studio => self
@@ -956,7 +984,8 @@ impl Render for Studio {
                 s.save_preferences();
                 cx.notify();
             }));
-        let can_play = self.selected.is_some() && self.store.is_some();
+        let can_play_take = self.selected.is_some() && self.store.is_some();
+        let can_play = can_play_take || self.audition.active();
         let export_subtitle = self.selected.as_ref().filter(|t| t.has_subtitles).map(|_| {
             Button::new("export-srt")
                 .outline()
@@ -1054,12 +1083,17 @@ impl Render for Studio {
                                 Button::new("export")
                                     .outline()
                                     .label(self.tr("Xuất WAV", "Export WAV"))
-                                    .disabled(!can_play)
+                                    .disabled(!can_play_take)
                                     .on_click(cx.listener(|s, _, _, cx| s.export(false, cx))),
                             )
                             .child(self.export_mp3_button(cx))
                             .children(export_subtitle)
                             .children(generate),
+                    )
+                    .children(
+                        self.audition_error().map(|message| {
+                            div().text_sm().text_color(muted).child(message.to_owned())
+                        }),
                     )
                     .children(
                         self.message
