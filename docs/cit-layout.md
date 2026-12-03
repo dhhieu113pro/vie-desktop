@@ -1,20 +1,22 @@
-# CIT Studio layout parity
+# CIT Studio layout in native GPUI
 
-The reference is the React `cit-ui` bundled by the old Tauri app at `vieneu-rs@8bb5181da54bcf1aa1253ad453c5ddbdec7c72dd`, especially `src/features/tts/TtsStudio.tsx` and `VoiceSelector.tsx`. The native app follows that UI organization without embedding a web view or exposing a local HTTP service.
+Reference: the React `cit-ui` bundled by the legacy Tauri build at `vieneu-rs@8bb5181da54bcf1aa1253ad453c5ddbdec7c72dd`. This is a native interpretation of the layout and workflows, not a webview, a pixel-identical copy, or full backend parity.
 
-| CIT surface | Current native layout and next visual step |
+| CIT surface | Native layout |
 | --- | --- |
-| Shared shell | Grouped Create/Library/System navigation, top engine control, shared playback/export footer with cancellable voice audition and neutral light/dark themes. Remaining: header commands, space-efficient navigation on narrower windows, seek and waveform controls, and About. |
-| Text to speech | Script editor with TXT import and character count, right-side language/voice/speed/action controls, stacked controls on narrower windows, and per-preset local voice preview. Remaining: playback timeline or waveform and advanced synthesis controls that the native backend actually supports. |
-| Lecture | Local title, slides, bullets and narration with exports. Align with CIT’s slide navigation, slide workspace, and inspector. |
-| Video dubbing | Local video and subtitles/audio controls. Align with CIT’s media-first workspace and ordered source, cue, voice and export steps. |
-| Dialogue | Native marked script and per-speaker preset choices. Align speaker controls, script and per-turn progress with CIT; use the same preset catalog UI where practical. |
-| Document reader | Native local file, page/chapter navigation and generation. Align reader and document navigation with CIT and share inspector controls. |
-| Batch | Native text import, generation queue, captions, resume and export. Align queue status and actions with CIT and reuse voice inspector controls. |
-| Voice cloning | No active route or clone tab yet. Do not display an enabled action for an unavailable capability. |
-| Compose video | Native text-based project and exports. Align the scene list, editor, preview and inspector; remote visual assets are outside this UI slice. |
-| Pronunciation | Native local dictionary. Align editing rows, validation and save feedback with CIT. |
-| History | Native search and playback/export. Align list/detail and restore actions with CIT while preserving delete confirmation. |
-| Settings and About | Native engine Setup and header theme/language controls. Align settings groups, model cards and status; add informational About content separately. |
+| Shared shell | Create, Library, and System groups; compact icon rail; engine, theme, and locale controls; shared playback status and export bar. |
+| Text to speech | Script and TXT actions on the left, preset search and filters, language, speed, and generation in the voice inspector. |
+| Lecture | Source, Voice, Export, and Outline stages, slide editing, a preview, local drafts, and supported local exports. |
+| Video dubbing | Source video first, subtitle editor, then voice, generation progress, and export. Local MP4/MOV and SRT/WebVTT only. |
+| Dialogue | Side-by-side script and speaker assignments with controls for turn spacing and generation; stacks at compact widths. |
+| Document reader | Local file and section navigation beside extracted text, copy, voice settings, generation, and edit-in-Studio. |
+| Batch | Script and voice controls beside the ordered file queue and ZIP exports. |
+| Custom voices | Informational screen. Voice enrollment and cloning have not been ported. Presets remain available in Studio. |
+| Compose | Scene editing and ordering beside a local still preview, voice controls, and MP4 export. |
+| Pronunciation | Editable rule rows with match-case, CSV import/export and editing, validation, and explicit Save. |
+| History | Searchable take list beside a detail panel with restore and confirmed deletion. |
+| Settings and About | Grouped preferences and engine cards, plus a separate app information view. |
 
-The picker uses only the engine's existing preset IDs and compatible text languages, adds accent-insensitive search and gender filters, and preserves a valid voice on language changes. Browsing does not download or synthesize anything. Explicit preview generates a short localized sample at 1× in memory on the regular offline worker, without writing History or changing the script or current preset. Stop suppresses playback immediately; an already-running local inference call cannot be interrupted. Physical speaker output still needs device verification. These steps are UI work, not evidence of inference or platform parity.
+The shared picker uses only existing preset IDs and compatible text languages. Browsing does not use the network or synthesize speech. Explicit audition speaks a short localized 1× sample through the local worker without creating a take, changing the script, or switching the selected voice. Cancel discards a pending result; an already-running model call can finish silently.
+
+Deliberately not copied: remote providers, a remote-access server, the old updater, unsupported synthesis controls, legacy visual templates, and unported transcription/translation. See [acceptance](acceptance.md) for test coverage and remaining platform work.

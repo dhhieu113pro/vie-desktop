@@ -4,6 +4,7 @@ use gpui_kit::component::input::Input;
 pub(super) struct Editor {
     project: lecture::Project,
     page: usize,
+    step: usize,
     title: Entity<InputState>,
     lecturer: Entity<InputState>,
     slide_title: Entity<InputState>,
@@ -51,6 +52,7 @@ impl Editor {
         let mut editor = Self {
             project,
             page: 0,
+            step: 0,
             title,
             lecturer,
             slide_title,
@@ -149,7 +151,11 @@ enum Export {
 }
 
 impl Studio {
-    pub(super) fn lecture_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn lecture_page(
+        &mut self,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let editor = &self.lecture;
@@ -185,8 +191,7 @@ impl Studio {
                 bullet.chars().take(300).collect::<String>()
             )));
         }
-        let mut view = v_flex().gap_4()
-            .child(div().text_2xl().font_semibold().child(self.tr("Bài giảng", "Lecture Studio")))
+        let sources = v_flex().gap_3()
             .child(div().text_sm().text_color(muted).child(self.tr(
                 "Soạn slide và lời dẫn trên máy. Dùng bộ máy và giọng đã chọn trong Phòng thu.",
                 "Edit slides and narration locally. Narration uses the engine and voice selected in Studio.",
@@ -198,40 +203,109 @@ impl Studio {
                 .child(Button::new("lecture-open").outline().label(self.tr("Mở dự án…", "Open project…"))
                     .disabled(editor.working)
                     .on_click(cx.listener(|state, _, window, cx| state.lecture_open(window, cx))))
-                .child(Button::new("lecture-export").outline().label(self.tr("Xuất dự án…", "Export project…"))
-                    .on_click(cx.listener(|state, _, _, cx| state.lecture_export(Export::Project, cx))))
-                .child(Button::new("lecture-html").outline().label(self.tr("Xuất HTML…", "Export slides as HTML…"))
-                    .on_click(cx.listener(|state, _, _, cx| state.lecture_export(Export::Html, cx))))
                 .child(Button::new("lecture-outline").outline().label(self.tr("Dùng tài liệu làm dàn ý", "Outline from open document"))
                     .disabled(editor.working || self.document.is_none())
                     .on_click(cx.listener(|state, _, window, cx| state.lecture_outline(window, cx)))))
             .child(h_flex().gap_3().child(div().flex_1().child(Input::new(&editor.title)))
                 .child(div().flex_1().child(Input::new(&editor.lecturer))))
-            .child(h_flex().gap_2().flex_wrap()
-                .child(Button::new("lecture-prev").outline().label("‹").disabled(editor.page == 0)
-                    .on_click(cx.listener(|state, _, window, cx| { state.lecture.navigate(-1, window, cx); cx.notify(); })))
-                .child(div().text_sm().child(format!("Slide {} / {count}", editor.page + 1)))
-                .child(Button::new("lecture-next").outline().label("›").disabled(editor.page + 1 >= count)
-                    .on_click(cx.listener(|state, _, window, cx| { state.lecture.navigate(1, window, cx); cx.notify(); })))
-                .child(Button::new("lecture-add").outline().label(self.tr("Thêm slide", "Add slide"))
-                    .disabled(count >= lecture::MAX_SLIDES)
-                    .on_click(cx.listener(|state, _, window, cx| { state.lecture.insert(window, cx); cx.notify(); })))
-                .child(Button::new("lecture-remove").outline().label(self.tr("Xóa slide", "Remove slide"))
-                    .disabled(count <= 1)
-                    .on_click(cx.listener(|state, _, window, cx| state.lecture_remove(window, cx)))))
-            .child(Input::new(&editor.slide_title))
-            .child(Textarea::new(&editor.bullets).h(px(84.)))
-            .child(Textarea::new(&editor.narration).h(px(96.)))
-            .child(h_flex().gap_3().flex_wrap()
-                .child(Button::new("lecture-render").primary().label(self.tr("Tạo lời dẫn WAV", "Generate narration WAV"))
-                    .disabled(!can_render)
-                    .on_click(cx.listener(|state, _, _, cx| state.lecture_render(cx))))
-                .child(Button::new("lecture-stop").outline().label(self.tr("Dừng sau slide này", "Stop after this slide"))
-                    .disabled(editor.progress.as_ref().is_none_or(|(p, _)| p.cancelled.load(Ordering::Relaxed)))
-                    .on_click(cx.listener(|state, _, _, cx| {
-                        if let Some((p, _)) = &state.lecture.progress { p.cancelled.store(true, Ordering::Relaxed); }
-                        cx.notify();
-                    })))
+            .child(Button::new("lecture-open-outline").primary().label(self.tr("Soạn dàn ý", "Edit outline"))
+                .on_click(cx.listener(|state, _, _, cx| { state.lecture.step = 3; cx.notify(); })));
+        let outline =
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("lecture-prev")
+                                .outline()
+                                .label("‹")
+                                .disabled(editor.page == 0)
+                                .on_click(cx.listener(|state, _, window, cx| {
+                                    state.lecture.navigate(-1, window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("Slide {} / {count}", editor.page + 1)),
+                        )
+                        .child(
+                            Button::new("lecture-next")
+                                .outline()
+                                .label("›")
+                                .disabled(editor.page + 1 >= count)
+                                .on_click(cx.listener(|state, _, window, cx| {
+                                    state.lecture.navigate(1, window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("lecture-add")
+                                .outline()
+                                .label(self.tr("Thêm slide", "Add slide"))
+                                .disabled(count >= lecture::MAX_SLIDES)
+                                .on_click(cx.listener(|state, _, window, cx| {
+                                    state.lecture.insert(window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("lecture-remove")
+                                .outline()
+                                .label(self.tr("Xóa slide", "Remove slide"))
+                                .disabled(count <= 1)
+                                .on_click(cx.listener(|state, _, window, cx| {
+                                    state.lecture_remove(window, cx)
+                                })),
+                        ),
+                )
+                .child(Input::new(&editor.slide_title))
+                .child(Textarea::new(&editor.bullets).h(px(84.)))
+                .child(Textarea::new(&editor.narration).h(px(96.)));
+        let mut narration = v_flex()
+            .gap_3()
+            .child(div().text_sm().text_color(muted).child(format!(
+                "{} · {}%",
+                self.engine.label(),
+                self.speed
+            )))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        Button::new("lecture-render")
+                            .primary()
+                            .label(self.tr("Tạo lời dẫn WAV", "Generate narration WAV"))
+                            .disabled(!can_render)
+                            .on_click(cx.listener(|state, _, _, cx| state.lecture_render(cx))),
+                    )
+                    .child(
+                        Button::new("lecture-stop")
+                            .outline()
+                            .label(self.tr("Dừng sau slide này", "Stop after this slide"))
+                            .disabled(
+                                editor
+                                    .progress
+                                    .as_ref()
+                                    .is_none_or(|(p, _)| p.cancelled.load(Ordering::Relaxed)),
+                            )
+                            .on_click(cx.listener(|state, _, _, cx| {
+                                if let Some((p, _)) = &state.lecture.progress {
+                                    p.cancelled.store(true, Ordering::Relaxed);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        let mut export = v_flex().gap_3().child(h_flex().gap_2().flex_wrap()
+                .child(Button::new("lecture-export").outline().label(self.tr("Xuất dự án…", "Export project…"))
+                    .on_click(cx.listener(|state, _, _, cx| state.lecture_export(Export::Project, cx))))
+                .child(Button::new("lecture-html").outline().label(self.tr("Xuất HTML…", "Export slides as HTML…"))
+                    .on_click(cx.listener(|state, _, _, cx| state.lecture_export(Export::Html, cx))))
                 .child(Button::new("lecture-mp4").outline().label(self.tr("Xuất video MP4…", "Export lecture MP4…"))
                     .disabled(!can_render)
                     .on_click(cx.listener(|s, _, _, cx| {
@@ -244,16 +318,61 @@ impl Studio {
                 "MP4 includes visible titles and bullets with local Vie narration. Requires FFmpeg; split crowded slides."
             )));
         if let Some((p, total)) = &editor.progress {
-            view = view.child(div().text_sm().child(format!(
+            narration = narration.child(div().text_sm().child(format!(
                 "{}: {} / {total}",
                 self.tr("Đã tạo", "Rendered"),
                 p.complete.load(Ordering::Relaxed)
             )));
         }
         if let Some(progress) = self.slide_video_status(Page::Lecture) {
-            view = view.child(progress);
+            export = export.child(progress);
         }
-        view.child(preview)
+        let labels = [
+            self.tr("Nguồn", "Source"),
+            self.tr("Giọng đọc", "Voice"),
+            self.tr("Xuất", "Export"),
+            self.tr("Dàn ý", "Outline"),
+        ];
+        let mut steps = h_flex().gap_2().flex_wrap();
+        for (step, label) in labels.into_iter().enumerate() {
+            let button = Button::new(("lecture-step", step))
+                .label(format!("{}. {label}", step + 1))
+                .on_click(cx.listener(move |state, _, _, cx| {
+                    state.lecture.step = step;
+                    cx.notify();
+                }));
+            steps = steps.child(if step == editor.step {
+                button.primary()
+            } else {
+                button.outline()
+            });
+        }
+        let body = match editor.step {
+            0 => workspace::panel("lecture-sources", labels[0], sources, cx),
+            1 => workspace::panel("lecture-voice", labels[1], narration, cx),
+            2 => workspace::panel("lecture-export-panel", labels[2], export, cx),
+            _ => workspace::split(
+                wide,
+                7.,
+                workspace::panel("lecture-outline-panel", labels[3], outline, cx),
+                workspace::panel(
+                    "lecture-slide-preview",
+                    self.tr("Xem trước slide", "Slide preview"),
+                    preview,
+                    cx,
+                ),
+            ),
+        };
+        v_flex()
+            .gap_4()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_semibold()
+                    .child(self.tr("Bài giảng", "Lecture Studio")),
+            )
+            .child(steps)
+            .child(body)
     }
 
     fn lecture_save(&mut self, cx: &mut Context<Self>) {

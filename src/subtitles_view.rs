@@ -1,7 +1,11 @@
 use super::*;
 
 impl Studio {
-    pub(super) fn subtitle_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn subtitle_page(
+        &mut self,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let source = self.subtitle_text.read(cx).value();
         let parsed = subtitles::parse(&source);
@@ -9,7 +13,6 @@ impl Studio {
         let enabled = !self.busy && count > 0 && self.worker.is_some() && self.store.is_some();
         let mut view = v_flex()
             .gap_4()
-            .child(div().text_2xl().font_semibold().child(self.tr("Lồng tiếng phụ đề", "Subtitle dubbing")))
             .child(div().text_sm().text_color(muted).child(self.tr(
                 "Dán hoặc mở SRT/WebVTT. Vie giữ mốc bắt đầu nếu có thể, dịch câu chồng nhau và xuất mốc thực tế.",
                 "Paste or open SRT/WebVTT. Vie preserves start times where possible, shifts overlaps, and exports adjusted cues.",
@@ -17,18 +20,42 @@ impl Studio {
             .child(Button::new("open-srt").outline().label(self.tr("Mở SRT/WebVTT…", "Open SRT/WebVTT…"))
                 .on_click(cx.listener(|state, _, window, cx| state.import_srt(window, cx))))
             .child(Textarea::new(&self.subtitle_text).h(px(250.)))
+            ;
+        let mut controls = v_flex()
+            .gap_3()
             .child(div().text_sm().text_color(muted).child(format!(
-                "{}: {count} · {}", self.tr("Câu phụ đề", "Cues"), self.engine.label())))
-            .child(h_flex().gap_3()
-                .child(Button::new("generate-srt").primary().label(self.tr("Tạo bản lồng tiếng", "Generate dubbed audio"))
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|state, _, _, cx| state.run_srt(cx))))
-                .child(Button::new("stop-srt").outline().label(self.tr("Dừng sau câu này", "Stop after this cue"))
-                    .disabled(self.subtitle_progress.as_ref().is_none_or(|(p, _)| p.cancelled.load(Ordering::Relaxed)))
-                    .on_click(cx.listener(|state, _, _, cx| {
-                        if let Some((p, _)) = &state.subtitle_progress { p.cancelled.store(true, Ordering::Relaxed); }
-                        cx.notify();
-                    }))));
+                "{}: {count} · {}",
+                self.tr("Câu phụ đề", "Cues"),
+                self.engine.label()
+            )))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        Button::new("generate-srt")
+                            .primary()
+                            .label(self.tr("Tạo bản lồng tiếng", "Generate dubbed audio"))
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|state, _, _, cx| state.run_srt(cx))),
+                    )
+                    .child(
+                        Button::new("stop-srt")
+                            .outline()
+                            .label(self.tr("Dừng sau câu này", "Stop after this cue"))
+                            .disabled(
+                                self.subtitle_progress
+                                    .as_ref()
+                                    .is_none_or(|(p, _)| p.cancelled.load(Ordering::Relaxed)),
+                            )
+                            .on_click(cx.listener(|state, _, _, cx| {
+                                if let Some((p, _)) = &state.subtitle_progress {
+                                    p.cancelled.store(true, Ordering::Relaxed);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
         if let Err(error) = parsed {
             view = view.child(
                 div()
@@ -38,13 +65,41 @@ impl Studio {
             );
         }
         if let Some((p, total)) = &self.subtitle_progress {
-            view = view.child(div().text_sm().child(format!(
+            controls = controls.child(div().text_sm().child(format!(
                 "{}: {} / {total}",
                 self.tr("Đã tạo", "Rendered"),
                 p.complete.load(Ordering::Relaxed)
             )));
         }
-        view.child(self.video_export_controls(cx))
+        let inspector = v_flex()
+            .gap_3()
+            .child(workspace::panel(
+                "dub-voice-panel",
+                self.tr("Giọng & tiến độ", "Voice and progress"),
+                controls,
+                cx,
+            ))
+            .child(workspace::panel(
+                "dub-export-panel",
+                self.tr("Xuất video", "Video export"),
+                self.video_export_controls(cx),
+                cx,
+            ));
+        let source = v_flex()
+            .gap_3()
+            .child(workspace::panel(
+                "dub-source-panel",
+                self.tr("Video nguồn", "Source video"),
+                self.video_source_controls(cx),
+                cx,
+            ))
+            .child(workspace::panel(
+                "dub-cues-panel",
+                self.tr("Phụ đề", "Subtitle cues"),
+                view,
+                cx,
+            ));
+        workspace::split(wide, 7., source, inspector)
     }
 
     fn import_srt(&mut self, window: &Window, cx: &mut Context<Self>) {

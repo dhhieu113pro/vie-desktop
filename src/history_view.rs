@@ -2,12 +2,16 @@ use super::*;
 use gpui_kit::component::input::Input;
 
 impl Studio {
-    pub(super) fn history(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut list = v_flex().gap_3();
+    pub(super) fn history(
+        &mut self,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
         let query = self.history_query.read(cx).value().trim().to_lowercase();
+        let mut list = v_flex().gap_2().child(Input::new(&self.history_query));
         let mut count = 0;
+        let mut selected = None;
         for (i, take) in self.takes.iter().enumerate() {
             if !query.is_empty()
                 && ![&take.excerpt, &take.voice, &take.engine]
@@ -17,75 +21,108 @@ impl Studio {
                 continue;
             }
             count += 1;
-            let (entry, restore, delete) = (take.clone(), take.clone(), take.clone());
-            list = list.child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_lg()
-                    .child(div().font_semibold().child(entry.excerpt.clone()))
-                    .child(div().text_sm().text_color(muted).child(format!(
-                        "{} · {} · {:.1} s",
-                        entry.engine, entry.voice, entry.duration
-                    )))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                Button::new(("take", i))
-                                    .outline()
-                                    .label(self.tr("Chọn", "Select"))
-                                    .on_click(
-                                        cx.listener(move |s, _, _, cx| s.select(entry.clone(), cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new(("restore", i))
-                                    .outline()
-                                    .label(self.tr("Khôi phục văn bản", "Restore script"))
-                                    .disabled(take.source.is_none())
-                                    .on_click(cx.listener(move |s, _, window, cx| {
-                                        s.restore_script(restore.clone(), window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new(("delete", i))
-                                    .outline()
-                                    .label(self.tr("Xóa", "Delete"))
-                                    .disabled(
-                                        self.deleting
-                                            || self.video_export.is_some()
-                                            || self.mp3_exporting
-                                            || self.batch_archive.is_some(),
-                                    )
-                                    .on_click(cx.listener(move |s, _, window, cx| {
-                                        s.delete_take(delete.clone(), window, cx)
-                                    })),
-                            ),
-                    ),
-            );
+            let active = self
+                .selected
+                .as_ref()
+                .is_some_and(|selection| selection.id == take.id);
+            if active {
+                selected = Some((i, take));
+            }
+            let entry = take.clone();
+            let mut row = Button::new(("take", i))
+                .w_full()
+                .accessibility_label(take.excerpt.clone())
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .child(div().max_w_full().truncate().child(take.excerpt.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("{} · {:.1} s", take.engine, take.duration)),
+                        ),
+                )
+                .on_click(cx.listener(move |s, _, _, cx| s.select(entry.clone(), cx)));
+            row = if active { row.primary() } else { row.outline() };
+            list = list.child(row);
         }
         if count == 0 {
-            let hint = if self.takes.is_empty() {
-                self.tr("Chưa có bản thu.", "No takes yet.")
-            } else {
-                self.tr("Không tìm thấy bản thu.", "No matching takes.")
-            };
-            list = list.child(div().text_color(muted).child(hint));
-        }
-        v_flex()
-            .gap_4()
-            .child(
+            list = list.child(
                 div()
-                    .text_2xl()
-                    .font_semibold()
-                    .child(self.tr("Lịch sử", "History")),
-            )
-            .child(Input::new(&self.history_query))
-            .child(list)
+                    .text_sm()
+                    .text_color(muted)
+                    .child(if self.takes.is_empty() {
+                        self.tr("Chưa có bản thu.", "No takes yet.")
+                    } else {
+                        self.tr("Không tìm thấy bản thu.", "No matching takes.")
+                    }),
+            );
+        }
+        let details = if let Some((i, take)) = selected {
+            let (restore, delete) = (take.clone(), take.clone());
+            v_flex()
+                .gap_3()
+                .child(div().font_semibold().child(take.excerpt.clone()))
+                .child(div().text_sm().text_color(muted).child(format!(
+                    "{} · {} · {:.1} s",
+                    take.engine, take.voice, take.duration
+                )))
+                .child(div().text_sm().text_color(muted).child(self.tr(
+                    "Dùng thanh phát bên dưới để nghe hoặc xuất tệp.",
+                    "Use the player below to listen or export.",
+                )))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new(("restore", i))
+                                .outline()
+                                .label(self.tr("Khôi phục văn bản", "Restore script"))
+                                .disabled(take.source.is_none())
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    s.restore_script(restore.clone(), window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("delete", i))
+                                .outline()
+                                .label(self.tr("Xóa", "Delete"))
+                                .disabled(
+                                    self.deleting
+                                        || self.video_export.is_some()
+                                        || self.mp3_exporting
+                                        || self.batch_archive.is_some(),
+                                )
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    s.delete_take(delete.clone(), window, cx)
+                                })),
+                        ),
+                )
+        } else {
+            v_flex().child(div().text_sm().text_color(muted).child(self.tr(
+                "Chọn bản thu để xem chi tiết.",
+                "Select a take to see its details.",
+            )))
+        };
+        workspace::split(
+            wide,
+            5.,
+            workspace::panel(
+                "history-list-panel",
+                &format!("{} ({count})", self.tr("Lịch sử", "History")),
+                list,
+                cx,
+            ),
+            workspace::panel(
+                "history-detail-panel",
+                self.tr("Chi tiết bản thu", "Take details"),
+                details,
+                cx,
+            ),
+        )
     }
 
     fn restore_script(&mut self, take: Take, window: &mut Window, cx: &mut Context<Self>) {

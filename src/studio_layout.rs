@@ -6,7 +6,11 @@ use gpui_kit::{
 };
 
 impl Studio {
-    pub(super) fn cit_navigation(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn cit_navigation(
+        &self,
+        rail: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let groups: [(&str, &str, &[(Page, &str, &str, IconName)]); 3] = [
             (
@@ -25,6 +29,12 @@ impl Studio {
                         "Phụ đề & lồng tiếng",
                         "Subtitles & dub",
                         IconName::Clapperboard,
+                    ),
+                    (
+                        Page::Clone,
+                        "Giọng tùy chỉnh",
+                        "Custom voices",
+                        IconName::Mic,
                     ),
                     (Page::Dialogue, "Hội thoại", "Dialogue", IconName::Users),
                     (
@@ -53,20 +63,25 @@ impl Studio {
             (
                 "HỆ THỐNG",
                 "SYSTEM",
-                &[(Page::Setup, "Thiết lập", "Setup", IconName::Settings)],
+                &[
+                    (Page::Setup, "Thiết lập", "Settings", IconName::Settings),
+                    (Page::About, "Giới thiệu", "About", IconName::Info),
+                ],
             ),
         ];
         let mut navigation = v_flex().gap_4();
         for (vi, en, items) in groups {
-            let mut group = v_flex().gap_1().child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(muted)
-                    .child(self.tr(vi, en)),
-            );
+            let mut group = v_flex().gap_1().when(!rail, |group| {
+                group.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(muted)
+                        .child(self.tr(vi, en)),
+                )
+            });
             for &(page, vi, en, icon) in items {
                 let name = self.tr(vi, en);
                 let selected = self.page == page;
@@ -78,9 +93,12 @@ impl Studio {
                 let mut row = h_flex()
                     .w_full()
                     .gap_2()
+                    .when(rail, |row| row.justify_center())
                     .child(Icon::new(icon))
-                    .child(div().flex_1().min_w_0().truncate().child(name));
-                if page == Page::History {
+                    .when(!rail, |row| {
+                        row.child(div().flex_1().min_w_0().truncate().child(name))
+                    });
+                if page == Page::History && !rail {
                     row = row.child(div().text_xs().child(format!("{}", self.takes.len())));
                 }
                 group = group.child(
@@ -89,6 +107,7 @@ impl Studio {
                         .w_full()
                         .selected(selected)
                         .accessibility_label(label)
+                        .tooltip(name)
                         .child(row)
                         .on_click(cx.listener(move |state, _, _, cx| {
                             state.audition.stop();
@@ -179,6 +198,7 @@ impl Studio {
         &self,
         wide: bool,
         height: Pixels,
+        generate_in_panel: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let border = cx.theme().border;
@@ -257,7 +277,7 @@ impl Studio {
                             ),
                     ),
             );
-        let panel = self.voice_panel(wide, height, cx);
+        let panel = self.voice_panel(wide, height, generate_in_panel, cx);
         if wide {
             h_flex()
                 .w_full()
@@ -276,10 +296,49 @@ impl Studio {
         }
     }
 
+    pub(super) fn inline_voice(
+        &self,
+        page: Page,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let open = self.inline_voice_page == Some(page);
+        let voice = self
+            .engine
+            .voices()
+            .iter()
+            .find(|voice| voice.id == self.voice)
+            .map_or(self.voice, |voice| voice.label);
+        v_flex()
+            .gap_2()
+            .child(
+                Button::new("inline-voice")
+                    .outline()
+                    .dropdown_caret(true)
+                    .aria_expanded(open)
+                    .label(format!("{}: {voice}", self.tr("Giọng", "Voice")))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.inline_voice_page = if s.inline_voice_page == Some(page) {
+                            None
+                        } else {
+                            Some(page)
+                        };
+                        s.language_picker_open = false;
+                        if s.inline_voice_page.is_none() {
+                            s.audition.stop();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(open, |area| {
+                area.child(self.voice_panel(false, px(0.), false, cx))
+            })
+    }
+
     fn voice_panel(
         &self,
         wide: bool,
         height: Pixels,
+        generate: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let border = cx.theme().border;
@@ -383,7 +442,7 @@ impl Studio {
             });
         }
         let list_height = if wide {
-            (height - px(530.)).max(px(185.)).min(px(420.))
+            (height - px(600.)).max(px(125.)).min(px(420.))
         } else {
             px(250.)
         };
@@ -540,7 +599,9 @@ impl Studio {
                 ))
             }))
             .child(self.speed_options(cx))
-            .when(wide, |this| this.child(self.generate_button(cx).w_full()))
+            .when(generate, |this| {
+                this.child(self.generate_button(cx).w_full())
+            })
     }
 
     fn speed_options(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

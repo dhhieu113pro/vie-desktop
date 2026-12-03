@@ -221,11 +221,39 @@ enum WorkerMessage {
     Evict(oneshot::Sender<()>),
 }
 
+type Synthesizer = fn(Request) -> Result<Artifact>;
+
+fn synthesize(
+    backend: &mut Option<Backend>,
+    fixture: Option<Synthesizer>,
+    request: Request,
+) -> Result<Artifact> {
+    if let Some(fixture) = fixture {
+        return fixture(request);
+    }
+    if backend.is_none() {
+        *backend = Some(Backend::from_env()?);
+    }
+    backend
+        .as_mut()
+        .expect("backend initialized")
+        .synthesize(request)
+}
+
 #[derive(Clone)]
 pub struct StudioWorker(mpsc::Sender<WorkerMessage>);
 
 impl StudioWorker {
     pub fn start() -> Result<Self> {
+        Self::spawn(None)
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
+    pub(super) fn start_fixture(fixture: Synthesizer) -> Result<Self> {
+        Self::spawn(Some(fixture))
+    }
+
+    fn spawn(fixture: Option<Synthesizer>) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<WorkerMessage>();
         std::thread::Builder::new()
             .name("vie-synthesis".into())
@@ -236,13 +264,7 @@ impl StudioWorker {
                         WorkerMessage::Generate(job) => job,
                         WorkerMessage::Audition(job) => {
                             let outcome = render_audition(job.request, &job.cancel, |request| {
-                                if backend.is_none() {
-                                    backend = Some(Backend::from_env()?);
-                                }
-                                backend
-                                    .as_mut()
-                                    .expect("backend initialized")
-                                    .synthesize(request)
+                                synthesize(&mut backend, fixture, request)
                             });
                             let _ = job.result.send(outcome);
                             continue;
@@ -261,19 +283,13 @@ impl StudioWorker {
                                     &job.path,
                                     &job.progress,
                                     |mut request| {
-                                        if backend.is_none() {
-                                            backend = Some(Backend::from_env()?);
-                                        }
                                         if let Some(dict) = &dict
                                             && let std::borrow::Cow::Owned(text) =
                                                 dict.apply(&request.text)
                                         {
                                             request.text = text;
                                         }
-                                        backend
-                                            .as_mut()
-                                            .expect("backend initialized")
-                                            .synthesize(request)
+                                        synthesize(&mut backend, fixture, request)
                                     },
                                 )
                             })();
@@ -287,17 +303,13 @@ impl StudioWorker {
                         }
                     };
                     let outcome = (|| -> Result<Take> {
-                        if backend.is_none() {
-                            backend = Some(Backend::from_env()?);
-                        }
                         let store = TakeStore::open()?;
-                        let backend = backend.as_mut().expect("backend initialized");
                         let dict = dictionary::Dictionary::load(store.root())?;
                         let mut say = |mut request: Request| -> Result<Artifact> {
                             if let std::borrow::Cow::Owned(text) = dict.apply(&request.text) {
                                 request.text = text;
                             }
-                            backend.synthesize(request)
+                            synthesize(&mut backend, fixture, request)
                         };
                         match job.operation {
                             Operation::Single => {

@@ -1,15 +1,14 @@
 use super::*;
 
 impl Studio {
-    pub(super) fn setup(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn setup(&mut self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let roots = self
             .store
             .as_ref()
             .and_then(|store| models::Roots::from_env(store.root().to_owned()).ok());
-        let mut view = v_flex().gap_4()
-            .child(div().text_2xl().font_semibold().child(self.tr("Thiết lập bộ máy", "Model setup")))
+        let mut view = v_flex().gap_3()
             .child(div().text_sm().text_color(muted).child(self.tr(
                 "Tải bộ máy và giọng chính thức. Văn bản và âm thanh vẫn ở trên máy.",
                 "Install official engine and voice packs. Your scripts and audio stay on this computer.",
@@ -160,10 +159,85 @@ impl Studio {
             }
             view = view.child(row);
         }
-        view.child(div().text_sm().text_color(muted).child(self.tr(
+        let view = view.child(div().text_sm().text_color(muted).child(self.tr(
             "Thư viện ONNX Runtime và SEA G2P được cài riêng. Xem README để biết cách thiết lập.",
             "ONNX Runtime and Turbo’s G2P library are installed separately. See the README.",
-        )))
+        )));
+        let mut theme_buttons = h_flex().gap_2().flex_wrap();
+        for (index, (theme, label)) in [
+            (Appearance::System, self.tr("Hệ thống", "System")),
+            (Appearance::Light, self.tr("Sáng", "Light")),
+            (Appearance::Dark, self.tr("Tối", "Dark")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button = Button::new(("settings-theme", index))
+                .label(label)
+                .on_click(cx.listener(move |s, _, window, cx| {
+                    s.appearance = theme;
+                    appearance::apply(theme, window, cx);
+                    s.save_preferences();
+                    cx.notify();
+                }));
+            theme_buttons = theme_buttons.child(if self.appearance == theme {
+                button.primary()
+            } else {
+                button.outline()
+            });
+        }
+        let settings = v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(self.tr("Giao diện", "Appearance")),
+            )
+            .child(theme_buttons)
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(self.tr("Ngôn ngữ", "Language")),
+            )
+            .child(
+                h_flex().gap_2().flex_wrap().children(
+                    [(false, "Tiếng Việt"), (true, "English")]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (english, label))| {
+                            let button = Button::new(("settings-language", index))
+                                .label(label)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.english = english;
+                                    s.save_preferences();
+                                    cx.notify();
+                                }));
+                            if self.english == english {
+                                button.primary()
+                            } else {
+                                button.outline()
+                            }
+                        }),
+                ),
+            );
+        workspace::split(
+            wide,
+            4.,
+            workspace::panel(
+                "setup-preferences",
+                self.tr("Cài đặt chung", "Preferences"),
+                settings,
+                cx,
+            ),
+            workspace::panel(
+                "setup-content",
+                self.tr("Bộ máy & giọng đọc", "Engines and voices"),
+                view,
+                cx,
+            ),
+        )
     }
 
     fn remove_model(&mut self, engine: Engine, window: &mut Window, cx: &mut Context<Self>) {

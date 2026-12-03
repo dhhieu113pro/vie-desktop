@@ -1,3 +1,4 @@
+mod about_view;
 mod appearance;
 mod audio_export;
 mod audio_export_view;
@@ -28,7 +29,10 @@ mod studio_layout;
 mod subtitles;
 mod subtitles_view;
 mod text_import;
+#[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
+mod ui_smoke;
 mod voice_catalog;
+mod workspace;
 
 use std::{
     fs::File,
@@ -71,6 +75,8 @@ enum Page {
     Dictionary,
     History,
     Setup,
+    About,
+    Clone,
 }
 
 struct Playback {
@@ -121,8 +127,15 @@ struct Studio {
     slide_video: Option<(Page, Arc<compose::Progress>, usize)>,
     dictionary_text: Entity<TextareaState>,
     dictionary_saving: bool,
+    dictionary_csv: bool,
+    dictionary_word: Entity<InputState>,
+    dictionary_reading: Entity<InputState>,
+    dictionary_match_case: bool,
+    dictionary_editing: Option<usize>,
     subtitle_progress: Option<(Arc<dialogue::Progress>, usize)>,
     video_export: Option<Arc<AtomicBool>>,
+    dub_source: Option<PathBuf>,
+    dub_choosing: bool,
     mp3_exporting: bool,
     dialogue_voices: std::collections::HashMap<String, &'static str>,
     dialogue_picker: Option<String>,
@@ -138,6 +151,7 @@ struct Studio {
     voice: &'static str,
     voice_query: Entity<InputState>,
     voice_filter: voice_catalog::VoiceFilter,
+    inline_voice_page: Option<Page>,
     language_picker_open: bool,
     engine_picker_open: bool,
     language: &'static str,
@@ -217,6 +231,14 @@ impl Studio {
             })
             .unwrap_or_else(|| dictionary::HEADER.into());
         let dictionary_text = cx.new(|cx| TextareaState::new(window, cx).rows(10));
+        _subscriptions.push(cx.subscribe_in(
+            &dictionary_text,
+            window,
+            |_, _, _: &InputEvent, _, cx| cx.notify(),
+        ));
+        let dictionary_word = cx.new(|cx| InputState::new(window, cx).placeholder("Từ gốc / Word"));
+        let dictionary_reading =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Cách đọc / Reading"));
         dictionary_text.update(cx, |input, cx| input.set_value(dictionary_raw, window, cx));
         let takes = store
             .as_ref()
@@ -259,8 +281,15 @@ impl Studio {
             slide_video: None,
             dictionary_text,
             dictionary_saving: false,
+            dictionary_csv: false,
+            dictionary_word,
+            dictionary_reading,
+            dictionary_match_case: true,
+            dictionary_editing: None,
             subtitle_progress: None,
             video_export: None,
+            dub_source: None,
+            dub_choosing: false,
             mp3_exporting: false,
             dialogue_voices: std::collections::HashMap::new(),
             dialogue_picker: None,
@@ -276,6 +305,7 @@ impl Studio {
             voice: voice_catalog::voice_for_language(prefs.engine, prefs.voice(), prefs.language()),
             voice_query,
             voice_filter: voice_catalog::VoiceFilter::All,
+            inline_voice_page: None,
             language_picker_open: false,
             engine_picker_open: false,
             language: prefs.language(),
@@ -677,7 +707,7 @@ impl Studio {
         .detach();
     }
 
-    fn batch_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn batch_page(&mut self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let value = self.batch_text.read(cx).value();
         let parsed = batch::parse(&value);
@@ -696,8 +726,7 @@ impl Studio {
             && self.batch_cancel.is_none()
             && self.batch_archive.is_none()
             && !self.deleting;
-        let mut content = v_flex().gap_4()
-            .child(div().text_2xl().font_semibold().child(self.tr("Tạo hàng loạt", "Batch Studio")))
+        let script = v_flex().gap_3()
             .child(div().text_sm().text_color(muted).child(self.tr(
                 "Dùng [P1], [P2] ở đầu dòng để tách bản thu. Dùng giọng đã chọn ở Phòng thu.",
                 "Put [P1], [P2] at the start of a line to split takes. Uses the voice selected in Studio.")))
@@ -708,6 +737,7 @@ impl Studio {
                     .checked(self.batch_captions).disabled(self.busy)
                     .on_change(cx.listener(|s, enabled, _, cx| { s.batch_captions = *enabled; cx.notify(); }))))
             .child(Textarea::new(&self.batch_text).h(px(225.)))
+            .child(self.inline_voice(Page::Batch, cx))
             .child(div().text_sm().text_color(muted).child(format!(
                 "{}: {count} / 100 · {}: {}", self.tr("Đoạn", "Items"),
                 self.tr("Bỏ qua mốc trống", "Empty markers"), parsed.empty_markers)))
@@ -721,20 +751,45 @@ impl Studio {
                     .on_click(cx.listener(|s, _, _, cx| {
                         if let Some(cancel) = &s.batch_cancel { cancel.store(true, Ordering::Relaxed); }
                         cx.notify();
-                    })))
-                .child(Button::new("export-batch-wav").outline().label(self.tr("ZIP WAV", "WAV ZIP"))
-                    .disabled(!can_export)
-                    .on_click(cx.listener(|s, _, _, cx| s.export_batch(batch::ArchiveAudio::Wav, cx))))
-                .child(Button::new("export-batch-mp3").outline().label(self.tr("ZIP MP3", "MP3 ZIP"))
-                    .disabled(!can_export)
-                    .on_click(cx.listener(|s, _, _, cx| s.export_batch(batch::ArchiveAudio::Mp3, cx))))
-                .child(Button::new("reset-batch").ghost().label(self.tr("Xóa kết quả khỏi danh sách", "Clear result list"))
-                    .disabled(self.busy || self.batch_snapshot.is_none())
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.batch_snapshot = None; s.batch_takes.clear(); s.batch_total = 0; s.message = None; cx.notify();
                     }))));
+        let mut queue = v_flex().gap_3().child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Button::new("export-batch-wav")
+                        .outline()
+                        .label(self.tr("ZIP WAV", "WAV ZIP"))
+                        .disabled(!can_export)
+                        .on_click(
+                            cx.listener(|s, _, _, cx| s.export_batch(batch::ArchiveAudio::Wav, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("export-batch-mp3")
+                        .outline()
+                        .label(self.tr("ZIP MP3", "MP3 ZIP"))
+                        .disabled(!can_export)
+                        .on_click(
+                            cx.listener(|s, _, _, cx| s.export_batch(batch::ArchiveAudio::Mp3, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("reset-batch")
+                        .ghost()
+                        .label(self.tr("Xóa kết quả khỏi danh sách", "Clear result list"))
+                        .disabled(self.busy || self.batch_snapshot.is_none())
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.batch_snapshot = None;
+                            s.batch_takes.clear();
+                            s.batch_total = 0;
+                            s.message = None;
+                            cx.notify();
+                        })),
+                ),
+        );
         if let Some((progress, total)) = &self.batch_archive {
-            content = content.child(
+            queue = queue.child(
                 h_flex()
                     .gap_2()
                     .flex_wrap()
@@ -759,7 +814,7 @@ impl Studio {
             );
         }
         if self.batch_total > 0 {
-            content = content.child(div().text_sm().child(format!(
+            queue = queue.child(div().text_sm().child(format!(
                 "{}: {} / {}",
                 if same {
                     self.tr("Đã lưu", "Saved")
@@ -770,24 +825,93 @@ impl Studio {
                 self.batch_total
             )));
         }
-        for item in &self.batch_takes {
-            let (index, label, take) = (item.index, &item.label, &item.take);
-            let selected = take.clone();
-            content = content.child(
-                h_flex()
-                    .gap_3()
-                    .child(div().child(format!("{label} · {:.1} s", take.duration)))
+        if count == 0 && self.batch_takes.is_empty() {
+            queue = queue.child(div().text_sm().text_color(muted).child(self.tr(
+                "Nhập văn bản để xem các đoạn ở đây.",
+                "Add a script to see its items here.",
+            )));
+        }
+        for (index, item) in parsed.items.iter().enumerate().take(100) {
+            if same && let Some(take) = self.batch_takes.iter().find(|take| take.index == index) {
+                queue = queue.child(self.batch_result_row(take, cx));
+                continue;
+            }
+            let excerpt = item
+                .text
+                .split_whitespace()
+                .take(12)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(100)
+                .collect::<String>();
+            queue = queue.child(
+                v_flex()
+                    .id(("batch-queued", index))
+                    .p_3()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
                     .child(
-                        Button::new(("batch-take", index))
-                            .outline()
-                            .label(self.tr("Chọn", "Select"))
-                            .on_click(
-                                cx.listener(move |s, _, _, cx| s.select(selected.clone(), cx)),
+                        h_flex()
+                            .gap_2()
+                            .justify_between()
+                            .child(div().text_sm().font_semibold().child(item.label.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(self.tr("Chờ", "Queued")),
                             ),
-                    ),
+                    )
+                    .child(div().text_sm().text_color(muted).child(excerpt)),
             );
         }
-        content
+        if !same {
+            for take in &self.batch_takes {
+                queue = queue.child(self.batch_result_row(take, cx));
+            }
+        }
+        workspace::split(
+            wide,
+            5.,
+            workspace::panel(
+                "batch-script-panel",
+                self.tr("Tạo hàng loạt", "Batch script"),
+                script,
+                cx,
+            ),
+            workspace::panel(
+                "batch-queue-panel",
+                &format!("{} ({count})", self.tr("Danh sách tệp", "File queue")),
+                queue,
+                cx,
+            ),
+        )
+    }
+
+    fn batch_result_row(
+        &self,
+        item: &batch::ResultItem,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (index, label, take) = (item.index, &item.label, &item.take);
+        let selected = take.clone();
+        h_flex()
+            .gap_3()
+            .justify_between()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(div().child(format!("{label} · {:.1} s", take.duration)))
+            .child(
+                Button::new(("batch-take", index))
+                    .outline()
+                    .label(self.tr("Chọn", "Select"))
+                    .on_click(cx.listener(move |s, _, _, cx| s.select(selected.clone(), cx))),
+            )
     }
 
     fn select(&mut self, take: Take, cx: &mut Context<Self>) {
@@ -835,9 +959,7 @@ impl Studio {
                     .await;
                 let done = this.update(cx, |state, cx| {
                     let done = state.playback.as_ref().is_none_or(|p| p.sink.empty());
-                    if done {
-                        cx.notify();
-                    }
+                    cx.notify();
                     done
                 });
                 if done.unwrap_or(true) {
@@ -921,12 +1043,14 @@ impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let wide = viewport.width >= px(930.);
+        let generate_in_panel = wide && viewport.height >= px(720.);
         let border = cx.theme().border;
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let sidebar = cx.theme().muted;
-        let navigation = self.cit_navigation(cx);
+        let rail = viewport.width < px(700.);
+        let navigation = self.cit_navigation(rail, cx);
         let engine_options = self
             .engine_picker_open
             .then(|| self.engine_options(cx).into_any_element());
@@ -949,19 +1073,22 @@ impl Render for Studio {
         };
         let body = match self.page {
             Page::Studio => self
-                .cit_studio(wide, viewport.height, cx)
+                .cit_studio(wide, viewport.height, generate_in_panel, cx)
                 .into_any_element(),
-            Page::Batch => self.batch_page(cx).into_any_element(),
-            Page::Dialogue => self.dialogue_page(cx).into_any_element(),
-            Page::Subtitles => self.subtitle_page(cx).into_any_element(),
-            Page::Documents => self.document_page(cx).into_any_element(),
-            Page::Lecture => self.lecture_page(cx).into_any_element(),
-            Page::Compose => self.compose_page(cx).into_any_element(),
+            Page::Batch => self.batch_page(wide, cx).into_any_element(),
+            Page::Dialogue => self.dialogue_page(wide, cx).into_any_element(),
+            Page::Subtitles => self.subtitle_page(wide, cx).into_any_element(),
+            Page::Documents => self.document_page(wide, cx).into_any_element(),
+            Page::Lecture => self.lecture_page(wide, cx).into_any_element(),
+            Page::Compose => self.compose_page(wide, cx).into_any_element(),
             Page::Dictionary => self.dictionary_page(cx).into_any_element(),
-            Page::History => self.history(cx).into_any_element(),
-            Page::Setup => self.setup(cx).into_any_element(),
+            Page::History => self.history(wide, cx).into_any_element(),
+            Page::Setup => self.setup(wide, cx).into_any_element(),
+            Page::About => self.about(cx).into_any_element(),
+            Page::Clone => self.clone_info(cx).into_any_element(),
         };
-        let generate = (self.page == Page::Studio && !wide).then(|| self.generate_button(cx));
+        let generate =
+            (self.page == Page::Studio && !generate_in_panel).then(|| self.generate_button(cx));
         let (appearance_icon, appearance_label) = match self.appearance {
             Appearance::System => (
                 gpui_kit::assets::IconName::Monitor,
@@ -986,6 +1113,42 @@ impl Render for Studio {
             }));
         let can_play_take = self.selected.is_some() && self.store.is_some();
         let can_play = can_play_take || self.audition.active();
+        let transport_progress = self
+            .selected
+            .as_ref()
+            .filter(|_| !self.audition.active())
+            .map(|take| {
+                let duration = take.duration.max(0.);
+                let elapsed = self.playback.as_ref().map_or(0., |p| {
+                    if p.sink.empty() {
+                        duration
+                    } else {
+                        p.sink.get_pos().as_secs_f64().min(duration)
+                    }
+                });
+                let fraction = if duration > 0. {
+                    (elapsed / duration).clamp(0., 1.) as f32
+                } else {
+                    0.
+                };
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div().h(px(4.)).flex_1().rounded_full().bg(border).child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_full()
+                                .bg(foreground),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{elapsed:.1} / {duration:.1} s")),
+                    )
+            });
         let export_subtitle = self.selected.as_ref().filter(|t| t.has_subtitles).map(|_| {
             Button::new("export-srt")
                 .outline()
@@ -1039,12 +1202,12 @@ impl Render for Studio {
                     .child(
                         v_flex()
                             .id("sidebar")
-                            .w(px(186.))
+                            .w(px(if rail { 58. } else { 186. }))
                             .overflow_y_scroll()
                             .h_full()
                             .flex_shrink_0()
                             .gap_6()
-                            .p_4()
+                            .p(px(if rail { 7. } else { 16. }))
                             .bg(sidebar)
                             .border_r_1()
                             .border_color(border)
@@ -1071,6 +1234,7 @@ impl Render for Studio {
                     .child(
                         h_flex()
                             .gap_3()
+                            .flex_wrap()
                             .child(
                                 Button::new("play")
                                     .outline()
@@ -1090,6 +1254,7 @@ impl Render for Studio {
                             .children(export_subtitle)
                             .children(generate),
                     )
+                    .children(transport_progress)
                     .children(
                         self.audition_error().map(|message| {
                             div().text_sm().text_color(muted).child(message.to_owned())

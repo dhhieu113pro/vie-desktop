@@ -12,9 +12,9 @@ pub const SAMPLE: &str =
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    word: String,
-    reading: String,
-    match_case: bool,
+    pub(super) word: String,
+    pub(super) reading: String,
+    pub(super) match_case: bool,
 }
 
 pub fn parse(input: &str) -> Result<Vec<Entry>> {
@@ -84,6 +84,21 @@ pub fn parse(input: &str) -> Result<Vec<Entry>> {
         }
     }
     Ok(entries)
+}
+
+pub(super) fn to_csv(entries: &[Entry]) -> Result<String> {
+    let mut writer = csv::Writer::from_writer(HEADER.as_bytes().to_vec());
+    for entry in entries {
+        writer.write_record([
+            entry.word.as_str(),
+            entry.reading.as_str(),
+            if entry.match_case { "có" } else { "không" },
+        ])?;
+    }
+    let bytes = writer.into_inner().map_err(|error| error.into_error())?;
+    let csv = String::from_utf8(bytes)?;
+    parse(&csv)?;
+    Ok(csv)
 }
 
 pub struct Dictionary {

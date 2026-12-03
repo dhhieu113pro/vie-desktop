@@ -1,17 +1,15 @@
 use super::*;
 
 impl Studio {
-    pub(super) fn document_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn document_page(
+        &mut self,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let mut view = v_flex()
             .gap_4()
-            .child(
-                div()
-                    .text_2xl()
-                    .font_semibold()
-                    .child(self.tr("Đọc tài liệu", "Document reader")),
-            )
             .child(div().text_sm().text_color(muted).child(self.tr(
                 "Đọc PDF có văn bản, DOCX hoặc TXT ngay trên máy. PDF quét cần OCR trước.",
                 "Read a text PDF, DOCX, or TXT locally. Scanned PDFs need OCR first.",
@@ -28,7 +26,25 @@ impl Studio {
                     .on_click(cx.listener(|state, _, _, cx| state.open_document(None, cx))),
             );
         let Some(document) = &self.document else {
-            return view;
+            return workspace::split(
+                wide,
+                5.,
+                workspace::panel(
+                    "document-source-panel",
+                    self.tr("Đọc tài liệu", "Read a document"),
+                    view,
+                    cx,
+                ),
+                workspace::panel(
+                    "document-text-panel",
+                    self.tr("Nội dung", "Extracted text"),
+                    div().text_sm().text_color(muted).child(self.tr(
+                        "Mở tài liệu để xem văn bản ở đây.",
+                        "Open a document to see its text here.",
+                    )),
+                    cx,
+                ),
+            );
         };
         let count = document.pages.len();
         let page = self.document_page;
@@ -112,44 +128,80 @@ impl Studio {
                 );
             }
         }
-        view.child(
-            div()
-                .id("document-preview")
-                .h(px(230.))
-                .overflow_y_scroll()
-                .border_1()
-                .border_color(border)
-                .rounded_lg()
-                .p_3()
-                .child(preview),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    Button::new("read-document-page")
-                        .primary()
-                        .label(self.tr("Tạo giọng cho trang/phần", "Generate page/section audio"))
-                        .disabled(!can_speak)
-                        .on_click(cx.listener(|state, _, _, cx| {
-                            if let Some(doc) = &state.document {
-                                let text = doc.pages[state.document_page].clone();
-                                state.generate_text(&text, cx);
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("send-page-to-studio")
-                        .outline()
-                        .label(self.tr("Chỉnh sửa trong Phòng thu", "Edit in Studio"))
-                        .disabled(text.is_empty())
-                        .on_click(
-                            cx.listener(|state, _, window, cx| {
+        let content = v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .id("document-preview")
+                    .h(px(230.))
+                    .overflow_y_scroll()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_lg()
+                    .p_3()
+                    .child(preview),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("read-document-page")
+                            .primary()
+                            .label(
+                                self.tr("Tạo giọng cho trang/phần", "Generate page/section audio"),
+                            )
+                            .disabled(!can_speak)
+                            .on_click(cx.listener(|state, _, _, cx| {
+                                if let Some(doc) = &state.document {
+                                    let text = doc.pages[state.document_page].clone();
+                                    state.generate_text(&text, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("copy-document-text")
+                            .outline()
+                            .label(self.tr("Sao chép", "Copy text"))
+                            .disabled(text.is_empty())
+                            .on_click(cx.listener(|state, _, _, cx| {
+                                if let Some(text) = state
+                                    .document
+                                    .as_ref()
+                                    .and_then(|doc| doc.pages.get(state.document_page))
+                                {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                    state.message =
+                                        Some(state.tr("Đã sao chép.", "Copied.").into());
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("send-page-to-studio")
+                            .outline()
+                            .label(self.tr("Chỉnh sửa trong Phòng thu", "Edit in Studio"))
+                            .disabled(text.is_empty())
+                            .on_click(cx.listener(|state, _, window, cx| {
                                 state.edit_document_page(window, cx)
-                            }),
-                        ),
-                ),
+                            })),
+                    ),
+            );
+        workspace::split(
+            wide,
+            5.,
+            workspace::panel(
+                "document-source-panel",
+                self.tr("Đọc tài liệu", "Read a document"),
+                view,
+                cx,
+            ),
+            workspace::panel(
+                "document-text-panel",
+                self.tr("Nội dung", "Extracted text"),
+                content,
+                cx,
+            ),
         )
     }
 

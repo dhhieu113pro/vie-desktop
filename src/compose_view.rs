@@ -83,7 +83,11 @@ impl Editor {
 }
 
 impl Studio {
-    pub(super) fn compose_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn compose_page(
+        &mut self,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let e = &self.compose;
         let count = e.project.scenes.len();
         let muted = cx.theme().muted_foreground;
@@ -102,8 +106,7 @@ impl Studio {
                         && (!scene.title.trim().is_empty() || !scene.narration.trim().is_empty()))
             });
         let ready = !self.busy && !e.choosing && self.worker.is_some() && has_content;
-        let mut view = v_flex().gap_4()
-            .child(div().text_2xl().font_semibold().child(self.tr("Dựng video", "Compose")))
+        let editor = v_flex().gap_3()
             .child(div().text_sm().text_color(muted).child(self.tr(
                 "Ghép cảnh, ảnh và lời dẫn tại máy. Dùng giọng đã chọn trong Phòng thu. Cần FFmpeg.",
                 "Build a video from scenes, stills, and optional narration. Uses your Studio voice locally. Requires FFmpeg.",
@@ -158,17 +161,70 @@ impl Studio {
                         cx.notify();
                     })))
                 .child(div().text_sm().text_color(muted).child(preview.chars().take(96).collect::<String>())))
-            .child(h_flex().gap_2().flex_wrap()
-                .child(Button::new("compose-export").primary().label(self.tr("Xuất MP4…", "Export MP4…"))
-                    .disabled(!ready).on_click(cx.listener(|s, _, _, cx| {
-                        let video = compose::Video::Compose(s.compose.snapshot(cx));
-                        s.start_slide_video(video, Page::Compose, cx);
-                    })))
-                .child(self.cancel_slide_video_button(Page::Compose, cx)));
+            ;
+        let scene_title = e.title.read(cx).value();
+        let mut output = v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .p_4()
+                    .min_h(px(137.))
+                    .rounded_lg()
+                    .bg(rgb(0x161616))
+                    .text_color(rgb(0xf5f5f5))
+                    .child(div().text_base().font_semibold().child(
+                        if scene_title.trim().is_empty() {
+                            self.tr("Tiêu đề cảnh", "Scene title").into()
+                        } else {
+                            scene_title
+                        },
+                    ))
+                    .children(e.current().image.clone().map(|path| {
+                        img(path)
+                            .w_full()
+                            .h(px(145.))
+                            .object_fit(ObjectFit::Contain)
+                    }))
+                    .child(div().text_xs().child(preview)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("compose-export")
+                            .primary()
+                            .label(self.tr("Xuất MP4…", "Export MP4…"))
+                            .disabled(!ready)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                let video = compose::Video::Compose(s.compose.snapshot(cx));
+                                s.start_slide_video(video, Page::Compose, cx);
+                            })),
+                    )
+                    .child(self.cancel_slide_video_button(Page::Compose, cx)),
+            );
         if let Some(progress) = self.slide_video_status(Page::Compose) {
-            view = view.child(progress);
+            output = output.child(progress);
         }
-        view
+        workspace::split(
+            wide,
+            7.,
+            workspace::panel(
+                "compose-scenes-panel",
+                self.tr("Cảnh & lời dẫn", "Scenes and narration"),
+                editor,
+                cx,
+            ),
+            workspace::panel(
+                "compose-output-panel",
+                self.tr("Xem trước & xuất", "Preview and export"),
+                output,
+                cx,
+            ),
+        )
     }
 
     fn compose_save(&mut self, cx: &mut Context<Self>) {

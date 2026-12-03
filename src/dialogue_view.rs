@@ -10,9 +10,12 @@ impl Studio {
             .unwrap_or(&voices[index % voices.len()])
     }
 
-    pub(super) fn dialogue_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn dialogue_page(
+        &mut self,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
         let parsed = dialogue::parse(&self.dialogue_text.read(cx).value());
         let can_add = !self.busy
             && parsed.as_ref().is_ok_and(|script| {
@@ -22,9 +25,8 @@ impl Studio {
             .gap_4()
             .child(
                 div()
-                    .text_2xl()
-                    .font_semibold()
-                    .child(self.tr("Hội thoại", "Dialogue")),
+                    .text_xs().text_color(muted)
+                    .child(format!("{} {}", self.dialogue_text.read(cx).value().chars().count(), self.tr("ký tự", "characters"))),
             )
             .child(div().text_sm().text_color(muted).child(self.tr(
                 "Bắt đầu lượt thoại bằng Tên: hoặc [Tên]:. Thụt đầu dòng nếu dòng tiếp theo có dấu hai chấm.",
@@ -87,79 +89,74 @@ impl Studio {
                 people = people.child(choices);
             }
         }
-        if !script.speakers.is_empty() {
-            content = content.child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_lg()
-                    .child(people),
-            );
+        if script.speakers.is_empty() {
+            people = people.child(div().text_sm().text_color(muted).child(self.tr(
+                "Thêm tên vào kịch bản để chọn giọng cho từng người.",
+                "Add speaker names to the script to assign their voices.",
+            )));
         }
         let enabled =
             !self.busy && !script.turns.is_empty() && self.worker.is_some() && self.store.is_some();
-        content = content
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(self.tr("Khoảng nghỉ", "Turn gap")),
-                    )
-                    .child(
-                        Button::new("dialogue-less-gap")
-                            .outline()
-                            .label("−")
-                            .disabled(self.busy || self.dialogue_gap == 0)
-                            .on_click(cx.listener(|state, _, _, cx| {
-                                state.dialogue_gap = state.dialogue_gap.saturating_sub(100);
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().child(format!("{} ms", self.dialogue_gap)))
-                    .child(
-                        Button::new("dialogue-more-gap")
-                            .outline()
-                            .label("+")
-                            .disabled(self.busy || self.dialogue_gap >= dialogue::MAX_GAP_MS)
-                            .on_click(cx.listener(|state, _, _, cx| {
-                                state.dialogue_gap =
-                                    (state.dialogue_gap + 100).min(dialogue::MAX_GAP_MS);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(
-                        Button::new("generate-dialogue")
-                            .primary()
-                            .label(self.tr("Tạo hội thoại", "Generate dialogue"))
-                            .disabled(!enabled)
-                            .on_click(cx.listener(|state, _, _, cx| state.run_dialogue(cx))),
-                    )
-                    .child(
-                        Button::new("stop-dialogue")
-                            .outline()
-                            .label(self.tr("Dừng sau lượt này", "Stop after this turn"))
-                            .disabled(
-                                self.dialogue_progress
-                                    .as_ref()
-                                    .is_none_or(|(p, _)| p.cancelled.load(Ordering::Relaxed)),
-                            )
-                            .on_click(cx.listener(|state, _, _, cx| {
-                                if let Some((p, _)) = &state.dialogue_progress {
-                                    p.cancelled.store(true, Ordering::Relaxed);
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
+        people = people.child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(self.tr("Khoảng nghỉ", "Turn gap")),
+                )
+                .child(
+                    Button::new("dialogue-less-gap")
+                        .outline()
+                        .label("−")
+                        .disabled(self.busy || self.dialogue_gap == 0)
+                        .on_click(cx.listener(|state, _, _, cx| {
+                            state.dialogue_gap = state.dialogue_gap.saturating_sub(100);
+                            cx.notify();
+                        })),
+                )
+                .child(div().child(format!("{} ms", self.dialogue_gap)))
+                .child(
+                    Button::new("dialogue-more-gap")
+                        .outline()
+                        .label("+")
+                        .disabled(self.busy || self.dialogue_gap >= dialogue::MAX_GAP_MS)
+                        .on_click(cx.listener(|state, _, _, cx| {
+                            state.dialogue_gap =
+                                (state.dialogue_gap + 100).min(dialogue::MAX_GAP_MS);
+                            cx.notify();
+                        })),
+                ),
+        );
+        content = content.child(
+            h_flex()
+                .gap_3()
+                .flex_wrap()
+                .child(
+                    Button::new("generate-dialogue")
+                        .primary()
+                        .label(self.tr("Tạo hội thoại", "Generate dialogue"))
+                        .disabled(!enabled)
+                        .on_click(cx.listener(|state, _, _, cx| state.run_dialogue(cx))),
+                )
+                .child(
+                    Button::new("stop-dialogue")
+                        .outline()
+                        .label(self.tr("Dừng sau lượt này", "Stop after this turn"))
+                        .disabled(
+                            self.dialogue_progress
+                                .as_ref()
+                                .is_none_or(|(p, _)| p.cancelled.load(Ordering::Relaxed)),
+                        )
+                        .on_click(cx.listener(|state, _, _, cx| {
+                            if let Some((p, _)) = &state.dialogue_progress {
+                                p.cancelled.store(true, Ordering::Relaxed);
+                            }
+                            cx.notify();
+                        })),
+                ),
+        );
         if let Some((progress, count)) = &self.dialogue_progress {
             content = content.child(div().text_sm().child(format!(
                 "{}: {} / {count}",
@@ -167,7 +164,26 @@ impl Studio {
                 progress.complete.load(Ordering::Relaxed)
             )));
         }
-        content
+        workspace::split(
+            wide,
+            7.,
+            workspace::panel(
+                "dialogue-script-panel",
+                self.tr("Kịch bản hội thoại", "Dialogue script"),
+                content,
+                cx,
+            ),
+            workspace::panel(
+                "dialogue-speakers-panel",
+                &format!(
+                    "{} ({})",
+                    self.tr("Giọng nhân vật", "Speaker voices"),
+                    script.speakers.len()
+                ),
+                people,
+                cx,
+            ),
+        )
     }
 
     fn add_dialogue_speaker(&mut self, window: &mut Window, cx: &mut Context<Self>) {

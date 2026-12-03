@@ -30,3 +30,6 @@ zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
 [patch.crates-io]
 libsoxr-sys = { git = "https://github.com/dhhieu113pro/vie", rev = "6285bfbf50d978261fd5d9a7c9b44243f2b3ef75" }
 
+
+[features]
+ui-smoke = ["gpui-kit/test-support"]
