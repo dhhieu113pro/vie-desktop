@@ -31,6 +31,8 @@ mod subtitles_view;
 mod text_import;
 #[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
 mod ui_smoke;
+#[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
+mod user_journey;
 mod voice_catalog;
 mod workspace;
 

@@ -22,6 +22,8 @@ Run `bash scripts/smoke-ui.sh` on Linux with a Vulkan driver (Mesa lavapipe work
 
 The FFmpeg suite separately verifies archive and media output with synthetic PCM. The platform chooser, physical speaker output and installed Windows/macOS apps are still outside this run. The Custom Voices screen is informational; it does not implement cloning. See [CIT layout mapping](cit-layout.md).
 
+The separate [user-journey test matrix](user-journey.md) lists the tested actions and gaps per screen and provides a repeatable first-run workflow test.
+
 ## Before replacing the Tauri build
 
 - Verify the runtime offline for each supported platform. Vie sets `ORT_DISABLE_TELEMETRY=1` before initialization and disables telemetry again before opening model sessions. With networking blocked, the pinned Linux library passed synthetic inference and the linked desktop executable passed all three real engine smokes. This does not certify other platforms or a shipped package. See [offline runtime verification](offline-runtime.md).

@@ -2,7 +2,7 @@
 use super::*;
 use gpui_kit::test::TestWindowExt;
 
-fn fixture_audio(_request: Request) -> Result<backend::Artifact> {
+pub(super) fn fixture_audio(_request: Request) -> Result<backend::Artifact> {
     let mut wav = Cursor::new(Vec::new());
     {
         let mut writer = hound::WavWriter::new(
