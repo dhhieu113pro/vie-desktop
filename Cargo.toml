@@ -21,6 +21,7 @@ rodio = { version = "0.21", default-features = false, features = ["playback", "w
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+unicode-normalization = "0.1"
 unicode-width = "0.2"
 vie-core = { git = "https://github.com/dhhieu113pro/vie", rev = "0a884ae8a577d15b433591735f07c38c6052491c", features = ["kokoro", "vieneu", "supertonic"] }
 zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
@@ -28,3 +29,4 @@ zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
 # Vie’s native MSVC distribution uses this upstream patch for SoXR discovery.
 [patch.crates-io]
 libsoxr-sys = { git = "https://github.com/dhhieu113pro/vie", rev = "6285bfbf50d978261fd5d9a7c9b44243f2b3ef75" }
+

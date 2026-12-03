@@ -23,9 +23,11 @@ mod models_view;
 mod preferences;
 mod runtime_privacy;
 mod studio;
+mod studio_layout;
 mod subtitles;
 mod subtitles_view;
 mod text_import;
+mod voice_catalog;
 
 use std::{
     fs::File,
@@ -46,6 +48,7 @@ use gpui_kit::{
         input::{InputEvent, InputState, Textarea, TextareaState},
         v_flex,
     },
+    prelude::FluentBuilder,
     *,
 };
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
@@ -116,6 +119,10 @@ struct Studio {
     batch_total: usize,
     engine: Engine,
     voice: &'static str,
+    voice_query: Entity<InputState>,
+    voice_filter: voice_catalog::VoiceFilter,
+    language_picker_open: bool,
+    engine_picker_open: bool,
     language: &'static str,
     speed: i32,
     store: Option<TakeStore>,
@@ -164,6 +171,13 @@ impl Studio {
                 })
             })
             .collect::<Vec<_>>();
+        let voice_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Tìm giọng / Find a voice…"));
+        _subscriptions.push(cx.subscribe_in(
+            &voice_query,
+            window,
+            |_, _, _: &InputEvent, _, cx| cx.notify(),
+        ));
         let history_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Tìm bản thu / Search takes…"));
         _subscriptions.push(cx.subscribe_in(
@@ -241,7 +255,11 @@ impl Studio {
             batch_captions: false,
             batch_total: 0,
             engine: prefs.engine,
-            voice: prefs.voice(),
+            voice: voice_catalog::voice_for_language(prefs.engine, prefs.voice(), prefs.language()),
+            voice_query,
+            voice_filter: voice_catalog::VoiceFilter::All,
+            language_picker_open: false,
+            engine_picker_open: false,
             language: prefs.language(),
             speed: prefs.speed(),
             store,
@@ -263,8 +281,16 @@ impl Studio {
         if self.english { en } else { vi }
     }
 
-    fn set_engine(&mut self, engine: Engine, cx: &mut Context<Self>) {
-        if self.engine != engine && !self.busy {
+    fn set_engine(&mut self, engine: Engine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.engine_picker_open = false;
+        if self.engine != engine {
+            self.language_picker_open = false;
+            self.voice_filter = voice_catalog::VoiceFilter::All;
+            self.voice_query
+                .update(cx, |query, cx| query.set_value("", window, cx));
             self.engine = engine;
             self.dialogue_voices.clear();
             self.dialogue_picker = None;
@@ -273,8 +299,8 @@ impl Studio {
             self.speed = 100;
             self.message = None;
             self.save_preferences();
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn save_preferences(&mut self) {
@@ -863,199 +889,21 @@ impl Studio {
         })
         .detach();
     }
-
-    fn studio(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let card = cx.theme().background;
-        let text_value = self.text.read(cx).value();
-        let char_count = text_value.chars().count();
-        let speed_label = format!("{:.2}×", self.speed as f32 / 100.0);
-        let speed_enabled = self.engine.supports_speed() && !self.busy;
-        let mut voices = h_flex().flex_wrap().gap_2();
-        for (index, voice) in self.engine.voices().iter().enumerate() {
-            let id = voice.id;
-            let button = Button::new(("voice", index))
-                .label(voice.label)
-                .disabled(self.busy)
-                .on_click(cx.listener(move |state, _, _, cx| {
-                    state.voice = id;
-                    state.save_preferences();
-                    cx.notify();
-                }));
-            voices = voices.child(if id == self.voice {
-                button.primary()
-            } else {
-                button.outline()
-            });
-        }
-        let mut languages = h_flex().flex_wrap().gap_2();
-        for (index, language) in self.engine.languages().iter().enumerate() {
-            let code = language.code;
-            let button = Button::new(("lang", index))
-                .label(language.label)
-                .disabled(self.busy)
-                .on_click(cx.listener(move |state, _, _, cx| {
-                    state.language = code;
-                    state.save_preferences();
-                    cx.notify();
-                }));
-            languages = languages.child(if code == self.language {
-                button.primary()
-            } else {
-                button.outline()
-            });
-        }
-        v_flex()
-            .gap_5()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_semibold()
-                            .child(self.tr("Tạo giọng nói", "Create speech")),
-                    )
-                    .child(div().text_sm().text_color(muted).child(self.tr(
-                        "Chuyển văn bản thành giọng nói ngay trên máy.",
-                        "Turn text into speech on this computer.",
-                    ))),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .bg(card)
-                    .border_1()
-                    .border_color(border)
-                    .rounded_lg()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().font_semibold().child(self.tr("Văn bản", "Script")))
-                            .child(
-                                Button::new("import-text")
-                                    .outline()
-                                    .label(self.tr("Thay bằng TXT…", "Replace with TXT…"))
-                                    .on_click(cx.listener(|s, _, window, cx| {
-                                        s.import_text(false, window, cx)
-                                    })),
-                            )
-                            .child(div().text_xs().text_color(muted).child(format!(
-                                "{} {char_count}",
-                                self.tr("Ký tự:", "Characters:")
-                            ))),
-                    )
-                    .child(Textarea::new(&self.text).h(px(230.))),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .bg(card)
-                    .border_1()
-                    .border_color(border)
-                    .rounded_lg()
-                    .child(div().font_semibold().child(self.tr("Giọng đọc", "Voice")))
-                    .child(voices)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(self.tr("Ngôn ngữ", "Language")),
-                    )
-                    .child(languages)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(self.tr("Tốc độ", "Speed")),
-                            )
-                            .child(
-                                Button::new("slower")
-                                    .outline()
-                                    .label("−")
-                                    .disabled(!speed_enabled || self.speed <= 75)
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.speed = (s.speed - 5).max(75);
-                                        s.save_preferences();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().child(speed_label))
-                            .child(
-                                Button::new("faster")
-                                    .outline()
-                                    .label("+")
-                                    .disabled(!speed_enabled || self.speed >= 150)
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.speed = (s.speed + 5).min(150);
-                                        s.save_preferences();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-    }
 }
 
 impl Render for Studio {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let wide = viewport.width >= px(930.);
         let border = cx.theme().border;
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let sidebar = cx.theme().muted;
-        let mut navigation = v_flex().gap_2();
-        for (index, (page, name)) in [
-            (Page::Studio, self.tr("Phòng thu", "Studio")),
-            (Page::Batch, self.tr("Hàng loạt", "Batch")),
-            (Page::Dialogue, self.tr("Hội thoại", "Dialogue")),
-            (Page::Subtitles, self.tr("Phụ đề", "Subtitles")),
-            (Page::Documents, self.tr("Tài liệu", "Documents")),
-            (Page::Lecture, self.tr("Bài giảng", "Lecture")),
-            (Page::Compose, self.tr("Dựng video", "Compose")),
-            (Page::Dictionary, self.tr("Từ điển", "Dictionary")),
-            (Page::History, self.tr("Lịch sử", "History")),
-            (Page::Setup, self.tr("Thiết lập", "Setup")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let button = Button::new(("page", index))
-                .label(name)
-                .on_click(cx.listener(move |state, _, _, cx| {
-                    state.page = page;
-                    cx.notify();
-                }));
-            navigation = navigation.child(if self.page == page {
-                button.primary()
-            } else {
-                button.ghost()
-            });
-        }
-        let mut models = v_flex().gap_2().child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(self.tr("BỘ MÁY", "ENGINE")),
-        );
-        for (i, &engine) in Engine::ALL.iter().enumerate() {
-            let button = Button::new(("engine", i))
-                .label(engine.label())
-                .disabled(self.busy)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_engine(engine, cx)));
-            models = models.child(if self.engine == engine {
-                button.primary()
-            } else {
-                button.outline()
-            });
-        }
+        let navigation = self.cit_navigation(cx);
+        let engine_options = self
+            .engine_picker_open
+            .then(|| self.engine_options(cx).into_any_element());
         let (play_label, detail) = {
             let p = self.playback.as_ref();
             let playing = p.is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
@@ -1072,7 +920,9 @@ impl Render for Studio {
             (label, detail)
         };
         let body = match self.page {
-            Page::Studio => self.studio(cx).into_any_element(),
+            Page::Studio => self
+                .cit_studio(wide, viewport.height, cx)
+                .into_any_element(),
             Page::Batch => self.batch_page(cx).into_any_element(),
             Page::Dialogue => self.dialogue_page(cx).into_any_element(),
             Page::Subtitles => self.subtitle_page(cx).into_any_element(),
@@ -1083,25 +933,7 @@ impl Render for Studio {
             Page::History => self.history(cx).into_any_element(),
             Page::Setup => self.setup(cx).into_any_element(),
         };
-        let generate = if self.page == Page::Studio {
-            let disabled = self.busy
-                || self.text.read(cx).value().trim().is_empty()
-                || self.worker.is_none()
-                || self.store.is_none();
-            Some(
-                Button::new("generate")
-                    .primary()
-                    .label(if self.busy {
-                        self.tr("Đang tạo…", "Generating…")
-                    } else {
-                        self.tr("Tạo giọng nói", "Generate speech")
-                    })
-                    .disabled(disabled)
-                    .on_click(cx.listener(|s, _, _, cx| s.generate(cx))),
-            )
-        } else {
-            None
-        };
+        let generate = (self.page == Page::Studio && !wide).then(|| self.generate_button(cx));
         let (appearance_icon, appearance_label) = match self.appearance {
             Appearance::System => (
                 gpui_kit::assets::IconName::Monitor,
@@ -1146,25 +978,30 @@ impl Render for Studio {
                         h_flex()
                             .gap_3()
                             .child(div().text_lg().font_semibold().child("Vie Studio"))
-                            .child(
-                                div().text_xs().text_color(muted).child(
+                            .when(wide, |row| {
+                                row.child(div().text_xs().text_color(muted).child(
                                     self.tr("GIỌNG ĐỌC NGOẠI TUYẾN", "OFFLINE VOICE STUDIO"),
-                                ),
-                            ),
+                                ))
+                            }),
                     )
                     .child(
-                        h_flex().gap_2().child(theme_button).child(
-                            Button::new("toggle-language")
-                                .outline()
-                                .label(if self.english { "VI" } else { "EN" })
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.english = !s.english;
-                                    s.save_preferences();
-                                    cx.notify();
-                                })),
-                        ),
+                        h_flex()
+                            .gap_2()
+                            .child(self.engine_control(cx))
+                            .child(theme_button)
+                            .child(
+                                Button::new("toggle-language")
+                                    .outline()
+                                    .label(if self.english { "VI" } else { "EN" })
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.english = !s.english;
+                                        s.save_preferences();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
+            .children(engine_options)
             .child(
                 h_flex()
                     .flex_1()
@@ -1182,8 +1019,7 @@ impl Render for Studio {
                             .bg(sidebar)
                             .border_r_1()
                             .border_color(border)
-                            .child(navigation)
-                            .child(models),
+                            .child(navigation),
                     )
                     .child(
                         div()
@@ -1192,7 +1028,7 @@ impl Render for Studio {
                             .h_full()
                             .min_w_0()
                             .overflow_y_scroll()
-                            .p_6()
+                            .p_4()
                             .child(body),
                     ),
             )
@@ -1293,7 +1129,7 @@ fn main() -> Result<()> {
         ),
     };
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.activate(true);
