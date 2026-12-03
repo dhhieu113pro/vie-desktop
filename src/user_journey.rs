@@ -225,6 +225,77 @@ fn offline_user_journey() {
         "03 STUDIO: canceled import, imported TXT, selected preset and adjusted speed, generated WAV/MP3"
     );
 
+    let engine = Engine::Turbo;
+    let index = Engine::ALL.iter().position(|&e| engine == e).unwrap();
+    let roots = models::Roots::from_env(data.clone()).unwrap();
+    assert!(!roots.has_override(), "run with VIE_MODELS_DIR unset");
+    let broken = roots.managed(engine);
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join(".vie-pack-v1"), engine.model_id()).unwrap();
+    let unmarked = roots.managed(Engine::Kokoro);
+    fs::create_dir_all(&unmarked).unwrap();
+    fs::write(unmarked.join("keep"), b"external").unwrap();
+    let derived = custom_voices::save(
+        &data,
+        "Synthetic settings fixture",
+        vie_core::vieneu::VoicePack {
+            codes: vec![[1; 16]],
+            emb: [0.025; 192],
+            dir: PathBuf::new(),
+        },
+    )
+    .unwrap();
+    let kokoro = Engine::ALL
+        .iter()
+        .position(|&e| e == Engine::Kokoro)
+        .unwrap();
+    j.visit(Page::Setup);
+    j.app
+        .update_window(j.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("download-model", index)).disabled(),
+                Some(true)
+            );
+            assert_ne!(window.find(("remove-model", index)).disabled(), Some(true));
+            assert_eq!(
+                window.find(("download-model", kokoro)).disabled(),
+                Some(true)
+            );
+            assert!(window.try_find(("remove-model", kokoro)).is_none());
+        })
+        .unwrap();
+    j.click(("remove-model", index));
+    j.app.simulate_prompt_answer("Cancel");
+    j.until(
+        || j.read(|s, _| !s.model_remove),
+        "pack removal prompt did not close",
+    );
+    assert!(broken.is_dir());
+    j.click(("remove-model", index));
+    j.app.simulate_prompt_answer("Remove");
+    j.until(
+        || j.read(|s, _| !s.model_remove),
+        "pack removal did not finish",
+    );
+    assert!(!broken.exists());
+    assert_eq!(fs::read(unmarked.join("keep")).unwrap(), b"external");
+    assert!(custom_voices::load(&data, &derived.id).is_ok());
+    assert!(data.join(format!("{studio_take}.wav")).is_file());
+    j.app
+        .update_window(j.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_ne!(
+                window.find(("download-model", index)).disabled(),
+                Some(true)
+            );
+            assert!(window.try_find(("remove-model", index)).is_none());
+        })
+        .unwrap();
+    println!(
+        "SETUP RECOVERY: canceled and confirmed removal of a damaged owned pack; download is available and other files remain"
+    );
+
     j.visit(Page::Batch);
     j.open("batch-import", Some(&batch));
     j.until(

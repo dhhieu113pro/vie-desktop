@@ -4,7 +4,7 @@ Run `bash scripts/test-user-journey.sh` from a Linux checkout with the normal Ru
 
 | Screen | User steps exercised | Not established by this test |
 | --- | --- | --- |
-| Settings / Setup | Open from first run, switch to English and Dark, and verify both persist after restart. | Fresh download, pause, resume, pack setup/removal on a physical machine. |
+| Settings / Setup | Switch to English and Dark and verify persistence. Cancel then confirm removal of an incomplete pack installed by Vie; Download becomes available, and unrelated models, takes and custom voices remain. | Fresh download, pause, resume, pack setup/removal on a physical machine. |
 | Text to Speech | Cancel file open without changing the editor; import TXT; select a preset; verify fixed Turbo speed and change/reset Kokoro speed; generate and export WAV and MP3. | Audible playback or preview quality through speakers. |
 | Custom Voices | In a separate guarded Linux run, canceled file selection, opened a synthetic reference WAV, checked rights gating, enrolled and used the voice, reopened Vie, synthesized a new sentence, canceled then confirmed deletion, and found the retained take in History by voice name before deletion and after reopening. | Real platform chooser, audible quality on hardware, and macOS/Windows are unverified. |
 | Batch | Import a two-item TXT script, enable captions, generate both items, and save a WAV/SRT ZIP with all four files. | Pause and resume of a long job under load. |

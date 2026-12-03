@@ -28,16 +28,33 @@ impl Studio {
                 .as_ref()
                 .map(|r| r.resolve(engine))
                 .unwrap_or_else(|| (models::Source::Missing, PathBuf::new()));
+            let managed = roots
+                .as_ref()
+                .filter(|r| !r.has_override())
+                .map(|r| r.managed_pack(engine));
+            let damaged = managed == Some(models::ManagedPack::Damaged);
+            let path = if damaged {
+                roots
+                    .as_ref()
+                    .expect("damaged pack has a root")
+                    .managed(engine)
+            } else {
+                path
+            };
             let missing_runtime = models::runtime_missing(engine);
-            let status = match source {
-                models::Source::Configured => {
-                    self.tr("Tệp mô hình đã cấu hình", "Configured files found")
+            let status = if damaged {
+                self.tr("Bản tải xuống bị thiếu tệp", "Installed pack is incomplete")
+            } else {
+                match source {
+                    models::Source::Configured => {
+                        self.tr("Tệp mô hình đã cấu hình", "Configured files found")
+                    }
+                    models::Source::Installed => self.tr("Đã cài đặt vào Vie", "Installed by Vie"),
+                    models::Source::Developer => {
+                        self.tr("Tìm thấy mô hình cục bộ", "Local development files found")
+                    }
+                    models::Source::Missing => self.tr("Chưa có bộ máy", "Not installed"),
                 }
-                models::Source::Installed => self.tr("Đã cài đặt vào Vie", "Installed by Vie"),
-                models::Source::Developer => {
-                    self.tr("Tìm thấy mô hình cục bộ", "Local development files found")
-                }
-                models::Source::Missing => self.tr("Chưa có bộ máy", "Not installed"),
             };
             let summary = format!(
                 "{status} · {}",
@@ -68,7 +85,7 @@ impl Studio {
                                 .primary()
                                 .label(self.tr("Tải và cài đặt", "Download and install"))
                                 .disabled(
-                                    roots.as_ref().is_none_or(models::Roots::has_override)
+                                    managed != Some(models::ManagedPack::Vacant)
                                         || self.busy
                                         || self.model_install.is_some()
                                         || self.model_remove
@@ -79,11 +96,15 @@ impl Studio {
                                 })),
                         ),
                 );
-            if source == models::Source::Installed {
+            if managed.is_some_and(models::ManagedPack::can_remove) {
                 row = row.child(
                     Button::new(("remove-model", index))
                         .outline()
-                        .label(self.tr("Xóa bản tải xuống", "Remove installed pack"))
+                        .label(if damaged {
+                            self.tr("Xóa bản tải bị lỗi", "Remove damaged pack")
+                        } else {
+                            self.tr("Xóa bản tải xuống", "Remove installed pack")
+                        })
                         .disabled(
                             self.busy
                                 || self.model_remove
@@ -94,6 +115,17 @@ impl Studio {
                             state.remove_model(engine, window, cx)
                         })),
                 );
+            }
+            if damaged {
+                row = row.child(div().text_sm().text_color(muted).child(self.tr(
+                    "Xóa bản tải bị lỗi để có thể tải lại.",
+                    "Remove the damaged pack before downloading it again.",
+                )));
+            } else if managed == Some(models::ManagedPack::Blocked) {
+                row = row.child(div().text_sm().text_color(muted).child(self.tr(
+                    "Thư mục đích không khả dụng. Vie sẽ không thay thế tệp hiện có.",
+                    "The install location is unavailable. Vie will not replace existing files.",
+                )));
             }
             if let Some(name) = missing_runtime {
                 row = row.child(div().text_sm().text_color(muted).child(format!(
@@ -250,7 +282,7 @@ impl Studio {
         let Ok(roots) = models::Roots::from_env(store.root().to_owned()) else {
             return;
         };
-        if roots.resolve(engine).0 != models::Source::Installed {
+        if roots.has_override() || !roots.managed_pack(engine).can_remove() {
             return;
         }
         self.model_remove = true;
@@ -312,7 +344,9 @@ impl Studio {
             Ok(roots) if !roots.has_override() => roots,
             _ => return,
         };
-        if roots.resolve(engine).0 != models::Source::Missing {
+        if roots.resolve(engine).0 != models::Source::Missing
+            || roots.managed_pack(engine) != models::ManagedPack::Vacant
+        {
             return;
         }
         let progress = Arc::new(models::Progress::default());

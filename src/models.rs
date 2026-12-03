@@ -55,6 +55,20 @@ pub enum Source {
     Missing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedPack {
+    Vacant,
+    Ready,
+    Damaged,
+    Blocked,
+}
+
+impl ManagedPack {
+    pub fn can_remove(self) -> bool {
+        matches!(self, Self::Ready | Self::Damaged)
+    }
+}
+
 #[derive(Clone)]
 pub struct Roots {
     app_data: PathBuf,
@@ -79,6 +93,41 @@ impl Roots {
         self.app_data.join("Models").join(engine.model_id())
     }
 
+    pub fn managed_pack(&self, engine: Engine) -> ManagedPack {
+        use std::io::ErrorKind::NotFound;
+
+        // Never descend through a symlink or a non-directory Models entry.
+        match fs::symlink_metadata(self.app_data.join("Models")) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == NotFound => return ManagedPack::Vacant,
+            _ => return ManagedPack::Blocked,
+        }
+        let target = self.managed(engine);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == NotFound => return ManagedPack::Vacant,
+            _ => return ManagedPack::Blocked,
+        }
+        let marker = target.join(MARKER);
+        let id = engine.model_id().as_bytes();
+        let owned = fs::symlink_metadata(&marker)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == id.len() as u64)
+            && File::open(marker).is_ok_and(|file| {
+                let mut contents = Vec::new();
+                file.take(id.len() as u64 + 1)
+                    .read_to_end(&mut contents)
+                    .is_ok()
+                    && contents == id
+            });
+        if !owned {
+            ManagedPack::Blocked
+        } else if target.join(engine.required_model_file()).is_file() {
+            ManagedPack::Ready
+        } else {
+            ManagedPack::Damaged
+        }
+    }
+
     pub fn resolve(&self, engine: Engine) -> (Source, PathBuf) {
         let present = |p: &Path| p.join(engine.required_model_file()).is_file();
         if let Some(root) = &self.configured {
@@ -92,7 +141,7 @@ impl Roots {
             );
         }
         let managed = self.managed(engine);
-        if managed.join(MARKER).is_file() && present(&managed) {
+        if self.managed_pack(engine) == ManagedPack::Ready {
             (Source::Installed, managed)
         } else if present(&self.developer) {
             (Source::Developer, self.developer.clone())
@@ -383,8 +432,8 @@ pub fn install(roots: &Roots, engine: Engine, progress: &Progress) -> Result<Pat
     );
     let output = roots.managed(engine);
     ensure!(
-        matches!(fs::symlink_metadata(&output), Err(ref e) if e.kind() == std::io::ErrorKind::NotFound),
-        "The managed target already exists. No files were replaced."
+        roots.managed_pack(engine) == ManagedPack::Vacant,
+        "The managed path is not available. No files were replaced."
     );
     progress.phase.store(CONTACTING, Ordering::Relaxed);
     let client = client()?;
@@ -445,18 +494,11 @@ pub fn remove_managed(roots: &Roots, engine: Engine) -> Result<()> {
         !roots.has_override(),
         "Externally configured models are not removed by Vie."
     );
-    let target = roots.managed(engine);
     ensure!(
-        fs::symlink_metadata(&target)?.is_dir(),
-        "Refusing to delete a non-directory model path."
-    );
-    let marker = target.join(MARKER);
-    ensure!(
-        fs::symlink_metadata(&marker)?.is_file()
-            && fs::read_to_string(marker)? == engine.model_id(),
+        roots.managed_pack(engine).can_remove(),
         "Refusing to delete a model not installed by Vie."
     );
-    fs::remove_dir_all(target).context("Remove app-managed model")
+    fs::remove_dir_all(roots.managed(engine)).context("Remove app-managed model")
 }
 
 fn parse_url<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Url, D::Error> {
@@ -602,7 +644,15 @@ mod tests {
         fs::write(&model, b"model").unwrap();
         assert_eq!(roots.resolve(engine).0, Source::Missing);
         fs::write(managed.join(MARKER), engine.model_id()).unwrap();
-        assert_eq!(roots.resolve(engine), (Source::Installed, managed));
+        assert_eq!(roots.resolve(engine), (Source::Installed, managed.clone()));
+        fs::remove_file(model).unwrap();
+        assert_eq!(roots.managed_pack(engine), ManagedPack::Damaged);
+        assert_eq!(roots.resolve(engine).0, Source::Missing);
+        // A fallback can synthesize, but it does not own the damaged managed path.
+        let developer_model = roots.developer.join(engine.required_model_file());
+        fs::create_dir_all(developer_model.parent().unwrap()).unwrap();
+        fs::write(developer_model, b"external").unwrap();
+        assert_eq!(roots.resolve(engine).0, Source::Developer);
         let external = Roots {
             configured: Some(tmp.path().join("external")),
             ..roots
@@ -616,9 +666,34 @@ mod tests {
         assert!(roots.managed(engine).is_dir());
         let foreign = roots.managed(Engine::Turbo);
         fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join(MARKER), engine.model_id()).unwrap();
+        assert_eq!(roots.managed_pack(Engine::Turbo), ManagedPack::Blocked);
         assert!(remove_managed(&roots, Engine::Turbo).is_err());
         remove_managed(&roots, engine).unwrap();
         assert!(foreign.is_dir());
         assert!(!roots.managed(engine).exists());
+        assert_eq!(roots.managed_pack(engine), ManagedPack::Vacant);
+        assert!(roots.developer.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_linked_models_parent_even_with_an_ownership_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let external = tmp.path().join("external-models");
+        let engine = Engine::Turbo;
+        let pack = external.join(engine.model_id());
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join(MARKER), engine.model_id()).unwrap();
+        std::os::unix::fs::symlink(&external, tmp.path().join("Models")).unwrap();
+        let roots = Roots {
+            app_data: tmp.path().to_owned(),
+            configured: None,
+            developer: tmp.path().join("dev"),
+        };
+        assert_eq!(roots.managed_pack(engine), ManagedPack::Blocked);
+        assert!(remove_managed(&roots, engine).is_err());
+        assert!(install(&roots, engine, &Progress::default()).is_err());
+        assert!(pack.join(MARKER).is_file());
     }
 }
