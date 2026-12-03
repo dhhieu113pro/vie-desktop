@@ -101,12 +101,7 @@ fn cit_workspace_smoke() {
                                     cx,
                                 )
                             });
-                            studio.document = Some(documents::Imported {
-                                name: "Local fixture.txt".into(),
-                                pages: vec!["Page one".into(), "Page two".into()],
-                                pdf: false,
-                                unreadable_pages: 0,
-                            });
+                            studio.document = Some(documents::Imported::render_fixture());
                             studio
                         })
                     },

@@ -1,11 +1,13 @@
 use std::{
-    fs::File,
+    collections::BTreeMap,
+    fs::{self, File},
     io::{Cursor, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
 use quick_xml::{Reader, events::Event};
+use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
 const MAX_INPUT_BYTES: u64 = 40 * 1024 * 1024;
@@ -15,11 +17,123 @@ const MAX_PAGES: usize = 300;
 const MAX_EXTRACTED_TEXT: usize = 2 * 1024 * 1024;
 const TARGET_SECTION_CHARS: usize = 4500;
 
+type Edits = BTreeMap<usize, String>;
+
 pub struct Imported {
     pub name: String,
     pub pages: Vec<String>,
     pub pdf: bool,
     pub unreadable_pages: usize,
+    edit_id: String,
+    edits: Edits,
+}
+
+pub struct PendingEdit {
+    path: PathBuf,
+    edits: Edits,
+}
+
+impl Imported {
+    #[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
+    pub fn render_fixture() -> Self {
+        Self {
+            name: "Local fixture.txt".into(),
+            pages: vec!["Page one".into(), "Page two".into()],
+            pdf: false,
+            unreadable_pages: 0,
+            edit_id: "render-fixture".into(),
+            edits: BTreeMap::new(),
+        }
+    }
+
+    pub fn text(&self, index: usize) -> &str {
+        self.edits
+            .get(&index)
+            .map_or(&self.pages[index], String::as_str)
+    }
+
+    pub fn edited(&self, index: usize) -> bool {
+        self.edits.contains_key(&index)
+    }
+
+    fn edit_path(&self, root: &Path) -> PathBuf {
+        root.join("reader-edits")
+            .join(format!("{}.json", self.edit_id))
+    }
+
+    pub fn restore_edits(&mut self, root: &Path) -> Result<()> {
+        let path = self.edit_path(root);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(meta.is_file(), "Invalid saved reader edits."),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let bytes = read_bounded(
+            File::open(path)?,
+            8 * MAX_EXTRACTED_TEXT as u64,
+            "Reader edits",
+        )?;
+        let edits: Edits = serde_json::from_slice(&bytes).context("Open saved reader edits")?;
+        self.validate_edits(&edits)?;
+        self.edits = edits;
+        Ok(())
+    }
+
+    pub fn prepare_edit(&self, root: &Path, index: usize, text: String) -> Result<PendingEdit> {
+        let original = self.pages.get(index).context("Invalid document section.")?;
+        let mut edits = self.edits.clone();
+        if &text == original {
+            edits.remove(&index);
+        } else {
+            edits.insert(index, text);
+        }
+        self.validate_edits(&edits)?;
+        Ok(PendingEdit {
+            path: self.edit_path(root),
+            edits,
+        })
+    }
+
+    fn validate_edits(&self, edits: &Edits) -> Result<()> {
+        ensure!(
+            edits.keys().all(|index| *index < self.pages.len())
+                && edits.values().map(String::len).sum::<usize>() <= MAX_EXTRACTED_TEXT
+                && edits.values().all(|text| text.chars().count() <= 30_000),
+            "Saved text exceeds the reader’s document or section limit."
+        );
+        Ok(())
+    }
+
+    pub fn apply_edit(&mut self, saved: PendingEdit) {
+        self.edits = saved.edits;
+    }
+
+    pub fn queued_sections(
+        &self,
+        start: usize,
+        to_end: bool,
+    ) -> impl Iterator<Item = (usize, &str)> {
+        let end = if to_end {
+            self.pages.len()
+        } else {
+            (start + 1).min(self.pages.len())
+        };
+        (start..end)
+            .map(|index| (index, self.text(index).trim()))
+            .filter(|(_, text)| !text.is_empty())
+    }
+}
+
+impl PendingEdit {
+    pub fn write(self) -> Result<Self> {
+        let directory = self.path.parent().context("No reader edit directory")?;
+        fs::create_dir_all(directory)?;
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(&mut temp, &self.edits)?;
+        temp.persist(&self.path)
+            .context("Save edited document text")?;
+        Ok(self)
+    }
 }
 
 pub fn open(path: &Path) -> Result<Imported> {
@@ -51,11 +165,24 @@ pub fn open(path: &Path) -> Result<Imported> {
         pages.iter().any(|text| !text.trim().is_empty()),
         "No readable text was found. Scanned PDFs need OCR before import."
     );
+    // Scope a reading copy to both the source path and the extracted revision.
+    // Neither the path nor any text from unedited pages is written to the sidecar.
+    let mut digest = Sha256::new();
+    let canonical = fs::canonicalize(path)?;
+    let name_bytes = canonical.as_os_str().as_encoded_bytes();
+    digest.update((name_bytes.len() as u64).to_le_bytes());
+    digest.update(name_bytes);
+    for page in &pages {
+        digest.update((page.len() as u64).to_le_bytes());
+        digest.update(page.as_bytes());
+    }
     Ok(Imported {
         name,
         pages,
         pdf,
         unreadable_pages,
+        edit_id: format!("{:x}", digest.finalize()),
+        edits: Edits::default(),
     })
 }
 
@@ -266,6 +393,63 @@ mod tests {
         zip.write_all(br#"<w:document xmlns:w="urn:w"><w:body><w:p><w:r><w:t>A &amp; B</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t><w:br/><w:t>line</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
         let input = zip.finish().unwrap().into_inner();
         assert_eq!(docx_text(input).unwrap(), "A & B\n\nSecond\nline");
+    }
+
+    #[test]
+    fn reader_edits_survive_reopen_without_touching_an_identical_other_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("reader.txt");
+        let other = tmp.path().join("other.txt");
+        let original = "Tiếng Việt có dấu.";
+        fs::write(&source, original).unwrap();
+        fs::write(&other, original).unwrap();
+        let mut doc = open(&source).unwrap();
+        let saved = doc
+            .prepare_edit(tmp.path(), 0, "Đã sửa.".into())
+            .unwrap()
+            .write()
+            .unwrap();
+        doc.apply_edit(saved);
+        assert!(doc.edited(0));
+        assert_eq!(
+            doc.queued_sections(0, true).collect::<Vec<_>>(),
+            [(0, "Đã sửa.")]
+        );
+        let mut reloaded = open(&source).unwrap();
+        reloaded.restore_edits(tmp.path()).unwrap();
+        assert_eq!(reloaded.text(0), "Đã sửa.");
+        let mut separate = open(&other).unwrap();
+        separate.restore_edits(tmp.path()).unwrap();
+        assert_eq!(separate.text(0), original);
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+        fs::write(&source, "Original changed.").unwrap();
+        let mut changed_source = open(&source).unwrap();
+        changed_source.restore_edits(tmp.path()).unwrap();
+        assert_eq!(changed_source.text(0), "Original changed.");
+    }
+
+    #[test]
+    fn ordered_playback_starts_at_selected_page_and_skips_blank_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("reading.pdf");
+        fs::write(&source, pdf()).unwrap();
+        let mut doc = open(&source).unwrap();
+        assert_eq!(
+            doc.queued_sections(0, true).collect::<Vec<_>>(),
+            [(0, "Page one"), (1, "Page two")]
+        );
+        assert_eq!(
+            doc.queued_sections(1, false).collect::<Vec<_>>(),
+            [(1, "Page two")]
+        );
+        let edit = doc.prepare_edit(tmp.path(), 0, String::new()).unwrap();
+        doc.apply_edit(edit);
+        assert_eq!(
+            doc.queued_sections(0, true).collect::<Vec<_>>(),
+            [(1, "Page two")]
+        );
+        assert_eq!(doc.queued_sections(0, false).count(), 0);
+        assert!(doc.prepare_edit(tmp.path(), 1, "a".repeat(30_001)).is_err());
     }
 
     #[test]

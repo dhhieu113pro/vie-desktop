@@ -352,8 +352,48 @@ fn offline_user_journey() {
         j.app.read_from_clipboard().unwrap().text().unwrap().trim(),
         text
     );
+    let edited = "Tiếng Việt được chỉnh trong Vie.";
+    j.click("edit-document-text");
+    let document_input_id = j.read(|state, _| state.document_editor.entity_id());
+    j.app
+        .update_window(j.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("input", document_input_id), cx);
+            window.press("ctrl-a", cx);
+            window.input("Cancel this", cx);
+        })
+        .unwrap();
+    j.click("cancel-document-edit");
+    assert!(j.read(|state, _| state.document.as_ref().unwrap().text(0) == text));
+
+    j.click("edit-document-text");
+    j.app
+        .update_window(j.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("input", document_input_id), cx);
+            window.press("ctrl-a", cx);
+            window.input(edited, cx);
+        })
+        .unwrap();
+    j.click("save-document-edit");
+    j.until(
+        || j.read(|s, _| !s.document_editing),
+        "did not save document edit",
+    );
+    assert_eq!(fs::read_to_string(&input).unwrap(), text);
+    j.open("open-document", Some(&input));
+    j.until(
+        || j.read(|s, _| !s.document_loading),
+        "did not reopen edited document",
+    );
+    assert!(j.read(|s, _| s.document.as_ref().unwrap().text(0) == edited));
+    j.click("copy-document-text");
+    assert_eq!(j.app.read_from_clipboard().unwrap().text().unwrap(), edited);
     j.generate("read-document-page", 1);
-    println!("07 DOCUMENTS: opened TXT, copied extracted content and narrated the section");
+    assert!(j.read(|s, _| s.selected.as_ref().unwrap().excerpt == edited));
+    println!(
+        "07 DOCUMENTS: canceled an inline edit, saved and reopened a reading copy, and narrated the saved text"
+    );
 
     j.visit(Page::Dictionary);
     j.text(|s| &s.dictionary_word, "VIE");
@@ -571,4 +611,67 @@ fn offline_custom_voice_journey() {
             .is_some_and(|take| take.voice == id && take.voice_name.as_deref() == Some(VOICE_NAME))
     }));
     println!("PASS History finds the retained take by name after voice deletion and restart");
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "requires a working Linux audio device or a disposable ALSA null configuration"]
+fn offline_document_playback_journey() {
+    let data = PathBuf::from(
+        std::env::var_os("VIE_DESKTOP_DATA_DIR").expect("isolated test data directory"),
+    );
+    assert!(data.is_dir() && data.read_dir().unwrap().next().is_none());
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("two-sections.txt");
+    let first = format!("First section. {}", "a".repeat(4470));
+    let second = "Second section. This is the end.";
+    fs::write(&source, format!("{first}\n\n{second}")).unwrap();
+    let mut j = Journey::start();
+    j.visit(Page::Documents);
+    j.open("open-document", Some(&source));
+    j.until(
+        || j.read(|s, _| s.document.as_ref().is_some_and(|doc| doc.pages.len() == 2)),
+        "document did not open with two sections",
+    );
+    j.click("play-document-remaining");
+    let clock = j.app.read(|cx| cx.background_executor().clone());
+    j.until(
+        || {
+            clock.advance_clock(Duration::from_millis(250));
+            j.read(|s, _| !s.busy)
+        },
+        "ordered document playback did not finish",
+    );
+    assert!(
+        j.read(|s, _| {
+            s.document_page == 1
+                && s.playback.is_some()
+                && s.takes.len() == 2
+                && s.takes[0].excerpt == second
+                && s.takes[1].excerpt.starts_with("First section.")
+        }),
+        "document failed to play both sections: {:?}",
+        j.read(|s, _| s.message.clone())
+    );
+    println!("DOCUMENT PLAYBACK: generated and played two sections in order");
+
+    j.click("previous-document-page");
+    j.click("play-document-remaining");
+    j.click("stop-document");
+    j.until(
+        || {
+            clock.advance_clock(Duration::from_millis(250));
+            j.read(|s, _| !s.busy)
+        },
+        "document did not finish stopping",
+    );
+    assert!(j.read(|s, _| {
+        s.document_run.is_none()
+            && s.playback.is_none()
+            && s.document_page == 0
+            && s.takes.len() == 3
+            && s.takes[0].excerpt.starts_with("First section.")
+    }));
+    println!(
+        "DOCUMENT PLAYBACK: Stop allowed one in-flight take to save and did not play the next section"
+    );
 }

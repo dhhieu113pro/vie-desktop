@@ -6,6 +6,8 @@ The first vertical slice is **Studio → Generate → Play / Export WAV**, with 
 
 **[Custom Voices](docs/voice-cloning.md)** clones a voice from a local WAV with VieNeu Turbo. Vie stores only the derived voice, and it stays available in Studio after restart.
 
+The [Documents workflow](docs/reader-workflow.md) supports local editing and playback from the selected page or section without changing the imported file.
+
 ## Screenshots
 
 Captured from the native GPUI app on Linux using sample projects and text. Click any screenshot to see it full size.

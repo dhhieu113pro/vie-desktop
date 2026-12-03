@@ -1,4 +1,14 @@
 use super::*;
+use anyhow::Context as _;
+use std::{collections::VecDeque, time::Duration};
+
+pub(super) struct ReadingRun {
+    token: Arc<()>,
+    pending: VecDeque<(usize, String)>,
+    request: Request,
+    pub(super) preparing: bool,
+    cancelled: bool,
+}
 
 impl Studio {
     pub(super) fn document_page(
@@ -8,6 +18,10 @@ impl Studio {
     ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        let active = self.document_run.is_some();
+        let editing = self.document_editing;
+        let changing = self.document_loading || self.document_saving;
+        let can_navigate = !active && !editing && !changing;
         let mut view = v_flex()
             .gap_4()
             .child(div().text_sm().text_color(muted).child(self.tr(
@@ -22,7 +36,7 @@ impl Studio {
                     } else {
                         self.tr("Mở PDF, DOCX hoặc TXT…", "Open PDF, DOCX or TXT…")
                     })
-                    .disabled(self.document_loading)
+                    .disabled(!can_navigate)
                     .on_click(cx.listener(|state, _, _, cx| state.open_document(None, cx))),
             );
         let Some(document) = &self.document else {
@@ -48,8 +62,9 @@ impl Studio {
         };
         let count = document.pages.len();
         let page = self.document_page;
-        let text = &document.pages[page];
-        let can_speak = !self.busy
+        let text = document.text(page);
+        let can_speak = can_navigate
+            && !self.busy
             && self.worker.is_some()
             && self.store.is_some()
             && !text.is_empty()
@@ -68,7 +83,7 @@ impl Studio {
                             Button::new("previous-document-page")
                                 .outline()
                                 .label("‹")
-                                .disabled(page == 0)
+                                .disabled(page == 0 || !can_navigate)
                                 .on_click(cx.listener(|state, _, _, cx| {
                                     state.document_page = state.document_page.saturating_sub(1);
                                     cx.notify();
@@ -87,7 +102,7 @@ impl Studio {
                             Button::new("next-document-page")
                                 .outline()
                                 .label("›")
-                                .disabled(page + 1 == count)
+                                .disabled(page + 1 == count || !can_navigate)
                                 .on_click(cx.listener(|state, _, _, cx| {
                                     if let Some(doc) = &state.document {
                                         state.document_page =
@@ -105,6 +120,7 @@ impl Studio {
                 document.unreadable_pages
             )));
         }
+        view = view.child(self.inline_voice(Page::Documents, cx));
         let mut preview = v_flex().gap_1().text_sm();
         if text.is_empty() {
             preview = preview.child(div().text_color(muted).child(self.tr(
@@ -128,19 +144,159 @@ impl Studio {
                 );
             }
         }
+        let display = if editing && !self.document_saving {
+            Textarea::new(&self.document_editor)
+                .h(px(230.))
+                .into_any_element()
+        } else {
+            div()
+                .id("document-preview")
+                .h(px(230.))
+                .overflow_y_scroll()
+                .border_1()
+                .border_color(border)
+                .rounded_lg()
+                .p_3()
+                .child(preview)
+                .into_any_element()
+        };
+        let play_remaining = can_navigate
+            && !self.busy
+            && self.worker.is_some()
+            && self.store.is_some()
+            && document.queued_sections(page, true).next().is_some();
+        let playing = self.playback.as_ref().is_some_and(|p| !p.sink.is_paused());
+        let position = self.playback.as_ref().and_then(|p| {
+            self.selected.as_ref().map(|take| {
+                format!(
+                    "{:.1} / {:.1} s",
+                    p.sink.get_pos().as_secs_f64().min(take.duration),
+                    take.duration
+                )
+            })
+        });
         let content = v_flex()
             .gap_3()
-            .child(
-                div()
-                    .id("document-preview")
-                    .h(px(230.))
-                    .overflow_y_scroll()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_lg()
-                    .p_3()
-                    .child(preview),
+            .child(display)
+            .when(document.edited(page), |view| {
+                view.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(self.tr("Bản chỉnh sửa lưu trong Vie", "Edits saved in Vie")),
+                )
+            })
+            .when(editing, |view| {
+                view.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("save-document-edit")
+                                .primary()
+                                .label(if self.document_saving {
+                                    self.tr("Đang lưu…", "Saving…")
+                                } else {
+                                    self.tr("Lưu văn bản", "Save text")
+                                })
+                                .disabled(self.document_saving)
+                                .on_click(
+                                    cx.listener(|state, _, _, cx| state.save_reader_edit(cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("cancel-document-edit")
+                                .outline()
+                                .label(self.tr("Bỏ thay đổi", "Discard changes"))
+                                .disabled(self.document_saving)
+                                .on_click(cx.listener(|state, _, _, cx| {
+                                    state.document_editing = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(!editing, |view| {
+                view.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("edit-document-text")
+                                .outline()
+                                .label(self.tr("Chỉnh sửa văn bản", "Edit text"))
+                                .disabled(!can_navigate || self.store.is_none())
+                                .on_click(cx.listener(|state, _, window, cx| {
+                                    state.begin_reader_edit(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("play-document-page")
+                                .primary()
+                                .label(self.tr("Phát trang/phần này", "Play this section"))
+                                .disabled(!can_speak)
+                                .on_click(
+                                    cx.listener(|state, _, _, cx| state.start_reading(false, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("play-document-remaining")
+                                .outline()
+                                .label(self.tr("Phát từ đây", "Play from here"))
+                                .disabled(!play_remaining)
+                                .on_click(
+                                    cx.listener(|state, _, _, cx| state.start_reading(true, cx)),
+                                ),
+                        )
+                        .when(active, |row| {
+                            row.child(
+                                Button::new("stop-document")
+                                    .outline()
+                                    .label(self.tr("Dừng đọc", "Stop reading"))
+                                    .disabled(
+                                        self.document_run.as_ref().is_some_and(|run| run.cancelled),
+                                    )
+                                    .on_click(
+                                        cx.listener(|state, _, _, cx| state.stop_document(cx)),
+                                    ),
+                            )
+                        }),
+                )
+            })
+            .when(
+                self.document_run.as_ref().is_some_and(|run| run.preparing),
+                |view| {
+                    view.child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(self.tr("Đang tạo âm thanh…", "Preparing audio…")),
+                    )
+                },
             )
+            .when(active && position.is_some(), |view| {
+                view.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("toggle-document-pause")
+                                .outline()
+                                .label(if playing {
+                                    self.tr("Tạm dừng", "Pause")
+                                } else {
+                                    self.tr("Tiếp tục", "Resume")
+                                })
+                                .on_click(cx.listener(|state, _, _, cx| state.play(cx))),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(position.unwrap_or_default()),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -154,7 +310,7 @@ impl Studio {
                             .disabled(!can_speak)
                             .on_click(cx.listener(|state, _, _, cx| {
                                 if let Some(doc) = &state.document {
-                                    let text = doc.pages[state.document_page].clone();
+                                    let text = doc.text(state.document_page).to_owned();
                                     state.generate_text(&text, cx);
                                 }
                             })),
@@ -163,14 +319,11 @@ impl Studio {
                         Button::new("copy-document-text")
                             .outline()
                             .label(self.tr("Sao chép", "Copy text"))
-                            .disabled(text.is_empty())
+                            .disabled(text.is_empty() || !can_navigate)
                             .on_click(cx.listener(|state, _, _, cx| {
-                                if let Some(text) = state
-                                    .document
-                                    .as_ref()
-                                    .and_then(|doc| doc.pages.get(state.document_page))
-                                {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                if let Some(doc) = &state.document {
+                                    let text = doc.text(state.document_page).to_owned();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                                     state.message =
                                         Some(state.tr("Đã sao chép.", "Copied.").into());
                                     cx.notify();
@@ -181,7 +334,7 @@ impl Studio {
                         Button::new("send-page-to-studio")
                             .outline()
                             .label(self.tr("Chỉnh sửa trong Phòng thu", "Edit in Studio"))
-                            .disabled(text.is_empty())
+                            .disabled(text.is_empty() || !can_navigate)
                             .on_click(cx.listener(|state, _, window, cx| {
                                 state.edit_document_page(window, cx)
                             })),
@@ -198,7 +351,7 @@ impl Studio {
             ),
             workspace::panel(
                 "document-text-panel",
-                self.tr("Nội dung", "Extracted text"),
+                self.tr("Nội dung", "Document text"),
                 content,
                 cx,
             ),
@@ -206,9 +359,10 @@ impl Studio {
     }
 
     pub(super) fn open_document(&mut self, requested: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.document_loading {
+        if self.document_loading || self.document_editing || self.document_run.is_some() {
             return;
         }
+        let store = self.store.clone();
         let picker = requested.is_none().then(|| {
             cx.prompt_for_paths(PathPromptOptions {
                 files: true,
@@ -231,7 +385,11 @@ impl Studio {
                 };
                 let doc = cx
                     .background_executor()
-                    .spawn(async move { documents::open(&path) })
+                    .spawn(async move {
+                        let mut doc = documents::open(&path)?;
+                        let warning = store.and_then(|store| doc.restore_edits(store.root()).err());
+                        Ok::<_, anyhow::Error>((doc, warning))
+                    })
                     .await?;
                 Ok(Some(doc))
             }
@@ -239,11 +397,11 @@ impl Studio {
             let _ = this.update(cx, |state, cx| {
                 state.document_loading = false;
                 match result {
-                    Ok(Some(doc)) => {
+                    Ok(Some((doc, warning))) => {
                         state.document = Some(doc);
                         state.document_page = 0;
                         state.page = Page::Documents;
-                        state.message = None;
+                        state.message = warning.map(|error| format!("{error:#}"));
                     }
                     Ok(None) => {}
                     Err(err) => state.message = Some(format!("{err:#}")),
@@ -254,11 +412,257 @@ impl Studio {
         .detach();
     }
 
+    fn begin_reader_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document_loading || self.document_editing || self.document_run.is_some() {
+            return;
+        }
+        let Some(document) = &self.document else {
+            return;
+        };
+        let text = document.text(self.document_page).to_owned();
+        self.document_editor
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.document_editing = true;
+        self.message = None;
+        cx.notify();
+    }
+
+    fn save_reader_edit(&mut self, cx: &mut Context<Self>) {
+        if !self.document_editing || self.document_saving {
+            return;
+        }
+        let (Some(document), Some(store)) = (&self.document, &self.store) else {
+            return;
+        };
+        let text = self.document_editor.read(cx).value().to_string();
+        let edit = match document.prepare_edit(store.root(), self.document_page, text) {
+            Ok(edit) => edit,
+            Err(error) => {
+                self.message = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.document_saving = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { edit.write() })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.document_saving = false;
+                match result {
+                    Ok(saved) => {
+                        if let Some(doc) = &mut state.document {
+                            doc.apply_edit(saved);
+                        }
+                        state.document_editing = false;
+                        state.message = Some(
+                            state
+                                .tr(
+                                    "Đã lưu trong Vie. Tệp gốc không thay đổi.",
+                                    "Saved in Vie. The original file is unchanged.",
+                                )
+                                .into(),
+                        );
+                    }
+                    Err(error) => state.message = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_reading(&mut self, to_end: bool, cx: &mut Context<Self>) {
+        if self.busy
+            || self.document_loading
+            || self.document_editing
+            || self.store.is_none()
+            || self.worker.is_none()
+        {
+            return;
+        }
+        let Some(document) = &self.document else {
+            return;
+        };
+        let pending: VecDeque<_> = document
+            .queued_sections(self.document_page, to_end)
+            .map(|(index, text)| (index, text.to_owned()))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        if pending
+            .iter()
+            .any(|(_, text)| text.chars().count() > 30_000)
+        {
+            self.message = Some(
+                self.tr(
+                    "Hãy rút gọn phần dài hơn 30.000 ký tự trước khi phát.",
+                    "Shorten sections longer than 30,000 characters before playing.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.playback = None;
+        self.audition.stop();
+        self.busy = true;
+        self.document_run = Some(ReadingRun {
+            token: Arc::new(()),
+            pending,
+            request: Request {
+                engine: self.engine,
+                voice: self.current_voice().to_owned(),
+                language: Some(self.language.into()),
+                speed: self.speed as f32 / 100.0,
+                text: String::new(),
+            },
+            preparing: false,
+            cancelled: false,
+        });
+        self.next_reading_section(cx);
+    }
+
+    pub(super) fn stop_document(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &mut self.document_run else {
+            return;
+        };
+        // Inference is synchronous on the worker; a stop prevents playback
+        // and later jobs, without racing a second job against the first.
+        if run.preparing {
+            run.cancelled = true;
+        } else {
+            self.document_run = None;
+            self.busy = false;
+        }
+        self.playback = None;
+        cx.notify();
+    }
+
+    fn finish_document_run(&mut self, cx: &mut Context<Self>) {
+        self.document_run = None;
+        self.busy = false;
+        cx.notify();
+    }
+
+    fn next_reading_section(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &mut self.document_run else {
+            return;
+        };
+        let Some((index, text)) = run.pending.pop_front() else {
+            self.finish_document_run(cx);
+            return;
+        };
+        let mut request = run.request.clone();
+        request.text = text;
+        let token = run.token.clone();
+        run.preparing = true;
+        self.playback = None;
+        self.document_page = index;
+        self.message = None;
+        let receiver = match self
+            .worker
+            .as_ref()
+            .ok_or_else(|| anyhow!("No synthesis worker"))
+            .and_then(|worker| worker.render(request))
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.message = Some(format!("{error:#}"));
+                self.finish_document_run(cx);
+                return;
+            }
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = receiver
+                .await
+                .map_err(|_| anyhow!("The synthesis worker stopped"))
+                .and_then(|result| result);
+            let _ = this.update(cx, |state, cx| {
+                let Some(run) = &mut state.document_run else {
+                    return;
+                };
+                if !Arc::ptr_eq(&run.token, &token) {
+                    return;
+                }
+                if run.cancelled {
+                    if let Ok(take) = outcome {
+                        state.takes.insert(0, take);
+                    }
+                    state.finish_document_run(cx);
+                    return;
+                }
+                run.preparing = false;
+                match outcome {
+                    Ok(take) => {
+                        let audio = state.store.as_ref().map(|store| store.wav(&take));
+                        state.selected = Some(take.clone());
+                        state.takes.insert(0, take);
+                        match audio.context("No take store").and_then(Playback::open) {
+                            Ok(playback) => {
+                                state.playback = Some(playback);
+                                state.watch_reading_section(token, cx);
+                            }
+                            Err(error) => {
+                                state.message = Some(format!("{error:#}"));
+                                state.finish_document_run(cx);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        state.message = Some(format!("{error:#}"));
+                        state.finish_document_run(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn watch_reading_section(&self, token: Arc<()>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let continue_waiting = this.update(cx, |state, cx| {
+                    if !state
+                        .document_run
+                        .as_ref()
+                        .is_some_and(|run| Arc::ptr_eq(&run.token, &token))
+                    {
+                        return false;
+                    }
+                    if let Some(playback) = &state.playback {
+                        if !playback.sink.empty() {
+                            cx.notify();
+                            return true;
+                        }
+                        state.next_reading_section(cx);
+                    } else {
+                        state.finish_document_run(cx);
+                    }
+                    false
+                });
+                if !continue_waiting.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn edit_document_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = &self.document else {
             return;
         };
-        let page = doc.pages[self.document_page].clone();
+        let page = doc.text(self.document_page).to_owned();
         let initial = self.text.read(cx).value();
         let confirm = (!initial.trim().is_empty()).then(|| {
             window.prompt(

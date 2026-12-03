@@ -128,6 +128,10 @@ struct Studio {
     document: Option<documents::Imported>,
     document_page: usize,
     document_loading: bool,
+    document_editor: Entity<TextareaState>,
+    document_editing: bool,
+    document_saving: bool,
+    document_run: Option<documents_view::ReadingRun>,
     lecture: lecture_view::Editor,
     compose: compose_view::Editor,
     slide_video: Option<(Page, Arc<compose::Progress>, usize)>,
@@ -192,6 +196,7 @@ impl Studio {
                 .rows(10)
                 .placeholder("Nhập hoặc dán văn bản / Type or paste text…")
         });
+        let document_editor = cx.new(|cx| TextareaState::new(window, cx).rows(10));
         let batch_text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(10)
@@ -304,6 +309,10 @@ impl Studio {
             document: None,
             document_page: 0,
             document_loading: false,
+            document_editor,
+            document_editing: false,
+            document_saving: false,
+            document_run: None,
             lecture,
             compose,
             slide_video: None,
@@ -952,6 +961,7 @@ impl Studio {
     }
 
     fn select(&mut self, take: Take, cx: &mut Context<Self>) {
+        self.stop_document(cx);
         self.playback = None;
         self.selected = Some(take);
         self.message = None;
@@ -959,6 +969,9 @@ impl Studio {
     }
 
     fn play(&mut self, cx: &mut Context<Self>) {
+        if self.document_run.as_ref().is_some_and(|run| run.preparing) {
+            return;
+        }
         if self.audition.active() {
             self.audition.stop();
             cx.notify();
@@ -1149,7 +1162,8 @@ impl Render for Studio {
                 cx.notify();
             }));
         let can_play_take = self.selected.is_some() && self.store.is_some();
-        let can_play = can_play_take || self.audition.active();
+        let can_play = (can_play_take || self.audition.active())
+            && !self.document_run.as_ref().is_some_and(|run| run.preparing);
         let transport_progress = self
             .selected
             .as_ref()
