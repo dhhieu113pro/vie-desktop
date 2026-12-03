@@ -12,13 +12,13 @@ System, Light and Dark appearance are selectable. The GPUI window was checked in
 | Documents and Lecture | The GPUI reader opened a multipage PDF and rendered a selected page. Lecture restored a local draft and generated a single ordered narration WAV. |
 | Compose and MP4 | GPUI saved reordered scenes and opened an original Compose script. Portable JSON retains scene text and aspect ratio without including image paths or provider settings. FFmpeg tests checked codecs, scene order, visible lecture bullets, captions, and audio alignment. Video dubbing preserved the source file. |
 | Audio export | The FFmpeg integration test encoded saved WAVs to MP3 without modifying them, paired correctly numbered MP3 and SRT files in a ZIP, and left no output on failure. |
-| Model Setup | The app installed the official checksummed packs. Kokoro, VieNeu Turbo and Supertonic 3 produced non-silent mono PCM at 24, 48 and 44.1 kHz respectively. This is a functionality check, not a verified no-network run. |
+| Model Setup | The app installed the official checksummed packs. Kokoro, VieNeu Turbo and Supertonic 3 produced non-silent mono PCM at 24, 48 and 44.1 kHz respectively. The Windows and macOS builds do not yet have equivalent coverage. |
 
 Normal Rust tests do not execute ONNX. With FFmpeg and ffprobe installed, `cargo test -- --ignored` exercises exported files using synthetic PCM by default. Keep the real-voice test overrides unset until offline runtime verification is cleared.
 
 ## Before replacing the Tauri build
 
-- Verify the runtime offline for each supported platform. Vie sets `ORT_DISABLE_TELEMETRY=1` before initialization and disables telemetry again before opening model sessions. The pinned Linux shared library passed a synthetic CPU inference and shutdown test with networking blocked. This alone does not certify full engine runs, other platforms, or a shipped package. See [offline runtime verification](offline-runtime.md).
+- Verify the runtime offline for each supported platform. Vie sets `ORT_DISABLE_TELEMETRY=1` before initialization and disables telemetry again before opening model sessions. With networking blocked, the pinned Linux library passed synthetic inference and the linked desktop executable passed all three real engine smokes. This does not certify other platforms or a shipped package. See [offline runtime verification](offline-runtime.md).
 - Test a clean authenticated checkout and lockfile on each intended OS. Verify native open and save dialogs, audible playback, model install/removal, permissions, cancel and restart, and full-disk failure. Linux testing used a virtual display, not a physical sound device. macOS and Windows builds have not been verified.
 - Keep packaging and signing separate from the source port. Audit model, voice, runtime and codec redistribution terms before bundling dependencies.
 - Decide which legacy features are release requirements. Custom-voice enrollment, legacy visual templates and project management, transcription and translation, and cloud providers are not yet ported. The desktop app intentionally does not expose the old remote-access listener or updater.

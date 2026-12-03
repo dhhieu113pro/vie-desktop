@@ -11,4 +11,15 @@ The test used ONNX Runtime 1.31.1, API 31, from the SHA-256-verified manylinux w
 - Turning off telemetry only after initialization emitted a device-ID initialization warning. Setting `ORT_DISABLE_TELEMETRY=1` before startup removed that warning. This is not evidence that the earlier process sent any data.
 - The Unix startup bootstrap was checked with the flag unset, set to `0`, and set to `1`; it enforced the opt-out and preserved arguments before continuing.
 
-Full real engine passes and Windows/macOS validation are separate from this library-level test.
+## Speech-engine results
+
+The headless acceptance build reused the exact desktop startup, model-root, and inference code and the same pinned Vie core. The linked Linux Vie Desktop executable then repeated the same checks through its `--smoke` entry point and produced the same frame counts. With the opt-out initially unset, the startup code applied it and retained it across re-execution. All runs used previously downloaded, verified models and a scratch data directory. The same no-route namespace and fatal socket filter applied for the full run.
+
+| Engine | WAV rate | Mono PCM frames | Result |
+| --- | ---: | ---: | --- |
+| VieNeu Turbo | 48,000 Hz | 138,240 | Passed |
+| Supertonic 3 | 44,100 Hz | 203,292 | Passed |
+| Kokoro | 24,000 Hz | 30,450 | Passed |
+
+Samples from both entry points contained non-silent 16-bit PCM, and none triggered the socket guard or the telemetry-device initialization warning. This covers Linux x86-64 CPU synthesis after model setup, not Windows/macOS or automatic model downloads.
+
