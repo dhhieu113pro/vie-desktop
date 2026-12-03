@@ -568,7 +568,7 @@ impl Studio {
             .worker
             .as_ref()
             .ok_or_else(|| anyhow!("No synthesis worker"))
-            .and_then(|worker| worker.render(request))
+            .and_then(|worker| worker.read_section(request))
         {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -591,18 +591,22 @@ impl Studio {
                     return;
                 }
                 if run.cancelled {
-                    if let Ok(take) = outcome {
-                        state.takes.insert(0, take);
+                    if let Ok(result) = outcome
+                        && result.fresh
+                    {
+                        state.takes.insert(0, result.take);
                     }
                     state.finish_document_run(cx);
                     return;
                 }
                 run.preparing = false;
                 match outcome {
-                    Ok(take) => {
-                        let audio = state.store.as_ref().map(|store| store.wav(&take));
-                        state.selected = Some(take.clone());
-                        state.takes.insert(0, take);
+                    Ok(result) => {
+                        let audio = state.store.as_ref().map(|store| store.wav(&result.take));
+                        state.selected = Some(result.take.clone());
+                        if result.fresh {
+                            state.takes.insert(0, result.take);
+                        }
                         match audio.context("No take store").and_then(Playback::open) {
                             Ok(playback) => {
                                 state.playback = Some(playback);

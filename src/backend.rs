@@ -620,6 +620,7 @@ pub struct Backend {
     roots: crate::models::Roots,
     data_root: PathBuf,
     loaded_root: Option<PathBuf>,
+    loaded_revisions: Option<([u8; 32], [u8; 32])>,
     // Cache only the currently selected model to cap process memory usage.
     loaded: Option<LoadedEngine>,
 }
@@ -631,6 +632,7 @@ impl Backend {
             roots: crate::models::Roots::from_env(data.root().to_owned())?,
             data_root: data.root().to_owned(),
             loaded_root: None,
+            loaded_revisions: None,
             loaded: None,
         })
     }
@@ -646,7 +648,9 @@ impl Backend {
             bail!("Install VieNeu Turbo in Setup before creating a custom voice.");
         }
         let (audio, sample_rate) = crate::custom_voices::read_reference(reference)?;
+        let revisions = Self::installed_revisions(source, &models);
         let pack = if self.loaded_root.as_ref() == Some(&models)
+            && self.loaded_revisions == revisions
             && let Some(LoadedEngine::Turbo(engine)) = &self.loaded
         {
             engine.enroll(&audio, sample_rate, denoise)
@@ -665,6 +669,28 @@ impl Backend {
         crate::custom_voices::save(&self.data_root, name, pack)
     }
 
+    fn installed_revisions(
+        source: crate::models::Source,
+        root: &std::path::Path,
+    ) -> Option<([u8; 32], [u8; 32])> {
+        if source != crate::models::Source::Installed {
+            return None;
+        }
+        crate::models::replay_revisions(root)
+    }
+
+    pub(crate) fn replay_revisions(&self, request: &Request) -> Option<([u8; 32], [u8; 32])> {
+        let (source, root) = self.roots.resolve(request.engine);
+        let (model, presets) = Self::installed_revisions(source, &root)?;
+        let voice =
+            if request.engine == Engine::Turbo && crate::custom_voices::is_id(&request.voice) {
+                crate::custom_voices::revision(&self.data_root, &request.voice).ok()?
+            } else {
+                presets
+            };
+        Some((model, voice))
+    }
+
     pub fn synthesize(&mut self, request: Request) -> Result<Artifact> {
         request.validate()?;
         let (source, models_root) = self.roots.resolve(request.engine);
@@ -675,7 +701,9 @@ impl Backend {
                 models_root.display()
             );
         }
-        if self.loaded.as_ref().map(LoadedEngine::kind) != Some(request.engine)
+        let revisions = Self::installed_revisions(source, &models_root);
+        if self.loaded_revisions != revisions
+            || self.loaded.as_ref().map(LoadedEngine::kind) != Some(request.engine)
             || self.loaded_root.as_ref() != Some(&models_root)
         {
             self.loaded = None;
@@ -703,6 +731,7 @@ impl Backend {
             })?;
             self.loaded = Some(loaded);
             self.loaded_root = Some(models_root.clone());
+            self.loaded_revisions = revisions;
         }
 
         let language = request.language.as_deref().filter(|code| *code != "auto");

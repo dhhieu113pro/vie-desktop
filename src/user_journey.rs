@@ -656,6 +656,33 @@ fn offline_document_playback_journey() {
 
     j.click("previous-document-page");
     j.click("play-document-remaining");
+    j.until(
+        || {
+            clock.advance_clock(Duration::from_millis(250));
+            j.read(|s, _| !s.busy)
+        },
+        "cached document playback did not finish",
+    );
+    assert!(j.read(|s, _| s.document_page == 1 && s.takes.len() == 2));
+    println!("DOCUMENT PLAYBACK: replay reused both sections without adding History takes");
+
+    j.click("previous-document-page");
+    j.click("edit-document-text");
+    let document_input_id = j.read(|state, _| state.document_editor.entity_id());
+    j.app
+        .update_window(j.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("input", document_input_id), cx);
+            window.press("ctrl-a", cx);
+            window.input("First section, edited.", cx);
+        })
+        .unwrap();
+    j.click("save-document-edit");
+    j.until(
+        || j.read(|s, _| !s.document_editing),
+        "did not save replay edit",
+    );
+    j.click("play-document-remaining");
     j.click("stop-document");
     j.until(
         || {
@@ -669,7 +696,7 @@ fn offline_document_playback_journey() {
             && s.playback.is_none()
             && s.document_page == 0
             && s.takes.len() == 3
-            && s.takes[0].excerpt.starts_with("First section.")
+            && s.takes[0].excerpt == "First section, edited."
     }));
     println!(
         "DOCUMENT PLAYBACK: Stop allowed one in-flight take to save and did not play the next section"
