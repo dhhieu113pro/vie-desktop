@@ -14,8 +14,7 @@ The Store display name is **Vie Voices**. This path builds an **unsigned x64 MSI
 
    Do not substitute an example identity. These are not credentials.
 
-2. Add the Actions secret `VIE_CORE_READ_TOKEN` with **Contents: Read** access to `dhhieu113pro/vie`, the private dependency. Scope it to that repo. Do not paste the token into a message or commit. This is not a Store credential. The workflow resolves dependencies before testing/building offline, and does not persist the token in checkouts.
-3. Run **Actions → Vie Voices Windows MSIX → Run workflow** on the default branch. Pick a monotonically increasing package version, such as `1.0.0.0` for the first build; the fourth component is reserved for the Store. The artifact contains the `VieVoices-x64-<version>.msix` and the Cargo lockfile used for the build. The logs show the MSIX SHA-256. Keep that lockfile with the candidate; first-time dependency resolution is not pinned by a checked-in desktop lockfile yet.
+2. Run **Actions → Vie Voices Windows MSIX → Run workflow** on the default branch. Pick a monotonically increasing package version, such as `1.0.0.0` for the first build; the fourth component is reserved for the Store. The workflow fetches the pinned revision from the public Vie repository, then tests and builds offline. The artifact contains the `VieVoices-x64-<version>.msix` and the Cargo lockfile used for the build. The logs show the MSIX SHA-256. Keep that lockfile with the candidate; first-time dependency resolution is not pinned by a checked-in desktop lockfile yet.
 
 ## Package locally on Windows
 

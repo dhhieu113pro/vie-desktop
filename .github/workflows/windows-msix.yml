@@ -51,7 +51,6 @@ jobs:
           repository: dhhieu113pro/vie
           ref: ${{ steps.core.outputs.revision }}
           path: .build/vie
-          token: ${{ secrets.VIE_CORE_READ_TOKEN }}
           persist-credentials: false
 
       - name: Prepare MSVC runtime dependencies
@@ -68,16 +67,7 @@ jobs:
 
       - name: Resolve Cargo dependencies
         shell: pwsh
-        env:
-          CORE_TOKEN: ${{ secrets.VIE_CORE_READ_TOKEN }}
         run: |
-          if (!$env:CORE_TOKEN) { throw 'Set VIE_CORE_READ_TOKEN with Contents: Read access to dhhieu113pro/vie.' }
-          $credential = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:CORE_TOKEN"))
-          Write-Output "::add-mask::$credential"
-          $env:GIT_CONFIG_COUNT = '1'
-          $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/dhhieu113pro/vie.extraheader'
-          $env:GIT_CONFIG_VALUE_0 = "Authorization: Basic $credential"
-          Remove-Item Env:CORE_TOKEN
           cargo fetch --target $env:TARGET
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 

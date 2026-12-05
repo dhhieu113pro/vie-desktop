@@ -23,8 +23,8 @@ serde_json = "1"
 tempfile = "3"
 unicode-normalization = "0.1"
 unicode-width = "0.2"
-vie-core = { git = "https://github.com/dhhieu113pro/vie", rev = "75951157e0962c94c3c58384f295a3b84ec7b601", features = ["kokoro", "vieneu", "supertonic"] }
-vie-shared = { git = "https://github.com/dhhieu113pro/vie", rev = "75951157e0962c94c3c58384f295a3b84ec7b601" }
+vie-core = { git = "https://github.com/dhhieu113pro/vie", rev = "bbf703220a45a8e71b1c41dd9d42351371b18640", features = ["kokoro", "vieneu", "supertonic"] }
+vie-shared = { git = "https://github.com/dhhieu113pro/vie", rev = "bbf703220a45a8e71b1c41dd9d42351371b18640" }
 zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
 
 # Vie’s native MSVC distribution uses this upstream patch for SoXR discovery.

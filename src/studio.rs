@@ -64,7 +64,7 @@ fn section_key(
     let recipe = if fixture {
         "vie-desktop-fixture-reader-pcm-v1"
     } else {
-        "vie-desktop-reader-pcm-v1:vie-core-75951157e0962c94c3c58384f295a3b84ec7b601"
+        "vie-desktop-reader-pcm-v1:vie-core-bbf703220a45a8e71b1c41dd9d42351371b18640"
     };
     let key = replay_key(ReplayInput {
         effective_text,
