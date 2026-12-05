@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 60
     env:
       TARGET: x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: '1.100.0'
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       MSIX_NAME: ${{ vars.VIE_MSIX_PACKAGE_NAME }}
       MSIX_PUBLISHER: ${{ vars.VIE_MSIX_PUBLISHER }}
@@ -60,7 +61,7 @@ jobs:
           if (!(Test-Path "$llvm\libclang.dll")) { throw "libclang.dll missing in $llvm" }
           "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
           "SOXR_INSTALL_DIR=$((Get-Item .build/vie).FullName)\third_party\soxr-install" >> $env:GITHUB_ENV
-          rustup target add $env:TARGET
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:TARGET --no-self-update
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python .build/vie/scripts/prepare-desktop.py win_amd64
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
