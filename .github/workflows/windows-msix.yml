@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 60
     env:
       TARGET: x86_64-pc-windows-msvc
-      CORE_REV: 0a884ae8a577d15b433591735f07c38c6052491c
+      RUSTUP_TOOLCHAIN: '1.100.0'
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       MSIX_NAME: ${{ vars.VIE_MSIX_PACKAGE_NAME }}
       MSIX_PUBLISHER: ${{ vars.VIE_MSIX_PUBLISHER }}
@@ -37,13 +37,21 @@ jobs:
           python scripts/test-msix.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+      - name: Read the Vie core revision from Cargo.toml
+        id: core
+        shell: pwsh
+        run: |
+          $revision = python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["dependencies"]["vie-core"]["rev"])'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($revision -notmatch '^[0-9a-f]{40}$') { throw 'vie-core must be pinned to a full commit SHA.' }
+          "revision=$revision" >> $env:GITHUB_OUTPUT
+
       - name: Check out pinned Vie core
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: dhhieu113pro/vie
-          ref: ${{ env.CORE_REV }}
+          ref: ${{ steps.core.outputs.revision }}
           path: .build/vie
-          token: ${{ secrets.VIE_CORE_READ_TOKEN }}
           persist-credentials: false
 
       - name: Prepare MSVC runtime dependencies
@@ -53,23 +61,14 @@ jobs:
           if (!(Test-Path "$llvm\libclang.dll")) { throw "libclang.dll missing in $llvm" }
           "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
           "SOXR_INSTALL_DIR=$((Get-Item .build/vie).FullName)\third_party\soxr-install" >> $env:GITHUB_ENV
-          rustup target add $env:TARGET
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:TARGET --no-self-update
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python .build/vie/scripts/prepare-desktop.py win_amd64
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Resolve Cargo dependencies
         shell: pwsh
-        env:
-          CORE_TOKEN: ${{ secrets.VIE_CORE_READ_TOKEN }}
         run: |
-          if (!$env:CORE_TOKEN) { throw 'Set VIE_CORE_READ_TOKEN with Contents: Read access to dhhieu113pro/vie.' }
-          $credential = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:CORE_TOKEN"))
-          Write-Output "::add-mask::$credential"
-          $env:GIT_CONFIG_COUNT = '1'
-          $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/dhhieu113pro/vie.extraheader'
-          $env:GIT_CONFIG_VALUE_0 = "Authorization: Basic $credential"
-          Remove-Item Env:CORE_TOKEN
           cargo fetch --target $env:TARGET
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 

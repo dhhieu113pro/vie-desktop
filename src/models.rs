@@ -22,6 +22,9 @@ const MAX_ARCHIVE: u64 = 1_000_000_000;
 const MAX_EXPANDED: u64 = 2_400_000_000;
 const MAX_ENTRIES: usize = 5_000;
 const MARKER: &str = ".vie-pack-v1";
+// The existing ownership marker remains unchanged. Only verified new installs get
+// a replay receipt. Old/manual packs continue working without persistent reuse.
+const REPLAY_RECEIPT: &str = ".vie-replay-v1";
 const PARTS: [&str; 2] = ["engine", "voices"];
 
 pub const CONTACTING: u8 = 0;
@@ -425,6 +428,27 @@ fn extract(
     Ok(())
 }
 
+pub(crate) fn replay_revisions(root: &Path) -> Option<([u8; 32], [u8; 32])> {
+    fn decode(value: &str) -> Option<[u8; 32]> {
+        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut bytes = [0; 32];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(bytes)
+    }
+    let path = root.join(REPLAY_RECEIPT);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() != 130 {
+        return None;
+    }
+    let receipt = fs::read_to_string(path).ok()?;
+    let (model, voices) = receipt.strip_suffix('\n')?.split_once('\n')?;
+    Some((decode(model)?, decode(voices)?))
+}
+
 pub fn install(roots: &Roots, engine: Engine, progress: &Progress) -> Result<PathBuf> {
     ensure!(
         !roots.has_override(),
@@ -438,6 +462,7 @@ pub fn install(roots: &Roots, engine: Engine, progress: &Progress) -> Result<Pat
     progress.phase.store(CONTACTING, Ordering::Relaxed);
     let client = client()?;
     let pack = get_catalog(&client, engine)?;
+    let replay_receipt = format!("{}\n{}\n", pack.engine.sha256, pack.voices.sha256);
     progress
         .total
         .store(pack.engine.bytes + pack.voices.bytes, Ordering::Relaxed);
@@ -484,6 +509,7 @@ pub fn install(roots: &Roots, engine: Engine, progress: &Progress) -> Result<Pat
     );
     progress.check()?;
     progress.phase.store(FINISHING, Ordering::Relaxed);
+    fs::write(staged.join(REPLAY_RECEIPT), replay_receipt)?;
     fs::write(staged.join(MARKER), engine.model_id())?;
     fs::rename(staged, &output).context("Promote verified model into app storage")?;
     Ok(output)

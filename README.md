@@ -32,13 +32,13 @@ See the [Microsoft Store build and validation guide](docs/windows-msix.md) to cr
 
 ## Run from source
 
-Building requires a current stable Rust toolchain, Git access to the private `dhhieu113pro/vie` repo, and the [GPUI Kit platform prerequisites](https://github.com/longbridge/gpui-kit/tree/57db94a3eaa74709237dfb37c61e764759b1906e). The desktop client also needs SoXR and a working audio output device.
+Building requires Rust 1.100 or newer, Git access to the public `dhhieu113pro/vie` repo, and the [GPUI Kit platform prerequisites](https://github.com/longbridge/gpui-kit/tree/57db94a3eaa74709237dfb37c61e764759b1906e). The desktop client also needs SoXR and a working audio output device.
 
 - **Linux:** install `build-essential`, `cmake`, `pkg-config`, `libclang-dev`, `libsoxr-dev`, `libasound2-dev`, `libfontconfig-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libx11-dev`, `libxcb1-dev`, and `libwayland-dev`. Run in a local desktop session with working graphics and audio.
 - **macOS:** install Xcode command-line tools, CMake, pkg-config and SoXR (`brew install cmake pkg-config libsoxr`).
 - **Windows:** use a Visual Studio Build Tools MSVC environment. Follow the core desktop setup for the matching Windows target and use its `SOXR_INSTALL_DIR`. The Cargo manifest applies the upstream Vie patch for MSVC SoXR discovery.
 
-Use the pinned [Vie integration guide](https://github.com/dhhieu113pro/vie/blob/0a884ae8a577d15b433591735f07c38c6052491c/docs/integrating.md#build-native-runtime-files) to prepare ONNX Runtime and G2P. After runtime setup, **Setup → Download and install** can install official checksummed model/voice packs directly into Vie’s app data folder. Vie also accepts a manual model directory via `VIE_MODELS_DIR`; unset it before launching to use app-managed packs. For manual installation, use the model setup scripts **in that Vie checkout**, not in this desktop repo. For example, on Linux x64:
+Use the pinned [Vie integration guide](https://github.com/dhhieu113pro/vie/blob/bbf703220a45a8e71b1c41dd9d42351371b18640/docs/integrating.md#build-native-runtime-files) to prepare ONNX Runtime and G2P. After runtime setup, **Setup → Download and install** can install official checksummed model/voice packs directly into Vie’s app data folder. Vie also accepts a manual model directory via `VIE_MODELS_DIR`; unset it before launching to use app-managed packs. For manual installation, use the model setup scripts **in that Vie checkout**, not in this desktop repo. For example, on Linux x64:
 
 ```sh
 # In the pinned Vie core checkout

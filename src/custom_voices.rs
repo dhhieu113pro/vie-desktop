@@ -90,6 +90,22 @@ fn read(path: &Path) -> Result<Stored> {
     Ok(pack)
 }
 
+pub(crate) fn revision(root: &Path, id: &str) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let pack = read(&path(root, id)?)?;
+    let mut hash = Sha256::new();
+    hash.update(b"vie-desktop-custom-voice-v1\0");
+    for frame in pack.codes {
+        for code in frame {
+            hash.update(code.to_le_bytes());
+        }
+    }
+    for sample in pack.embedding {
+        hash.update(sample.to_le_bytes());
+    }
+    Ok(hash.finalize().into())
+}
+
 pub fn list(root: &Path) -> Result<Vec<Voice>> {
     let items = match fs::read_dir(root.join(DIRECTORY)) {
         Ok(items) => items,

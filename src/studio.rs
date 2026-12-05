@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::Write as _,
     path::{Path, PathBuf},
@@ -9,6 +10,8 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use futures_channel::oneshot;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use vie_shared::{ReplayInput, replay_key};
 
 use crate::{
     backend::{Artifact, Backend, Request},
@@ -36,6 +39,50 @@ pub struct Take {
     pub has_subtitles: bool,
     #[serde(default)]
     pub source: Option<SourceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay: Option<ReplayEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct ReplayEntry {
+    key: String,
+    wav_bytes: u64,
+}
+
+pub struct ReaderTake {
+    pub take: Take,
+    pub fresh: bool,
+}
+
+fn section_key(
+    request: &Request,
+    effective_text: &str,
+    revisions: ([u8; 32], [u8; 32]),
+    fixture: bool,
+) -> Option<String> {
+    // Bump this when the pinned engine, preprocessing or saved audio recipe changes.
+    let recipe = if fixture {
+        "vie-desktop-fixture-reader-pcm-v1"
+    } else {
+        "vie-desktop-reader-pcm-v1:vie-core-bbf703220a45a8e71b1c41dd9d42351371b18640"
+    };
+    let key = replay_key(ReplayInput {
+        effective_text,
+        engine_id: request.engine.model_id(),
+        model_revision: revisions.0,
+        voice_id: &request.voice,
+        voice_revision: revisions.1,
+        recipe_revision: Sha256::digest(recipe).into(),
+        language: request
+            .language
+            .as_deref()
+            .filter(|language| *language != "auto"),
+        synthesis_speed: request.speed,
+    })?;
+    // Keep History restoration exact even if the dictionary maps different
+    // original scripts to the same effective speech.
+    let script = Sha256::digest(request.text.as_bytes());
+    Some(format!("{key}-{script:x}"))
 }
 
 #[derive(Clone)]
@@ -92,6 +139,32 @@ impl TakeStore {
         Ok(takes)
     }
 
+    fn replay_index(&self) -> HashMap<String, Take> {
+        let mut index = HashMap::new();
+        for take in self.load().unwrap_or_default() {
+            if let Some(key) = take.replay.as_ref().map(|entry| entry.key.clone()) {
+                index.entry(key).or_insert(take);
+            }
+        }
+        index
+    }
+
+    fn can_replay(&self, take: &Take) -> bool {
+        let Some(entry) = take.replay.as_ref() else {
+            return false;
+        };
+        let wav = self.wav(take);
+        let good = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .filter(|meta| meta.is_file())
+        };
+        good(&self.path(&take.id, "json")).is_some()
+            && good(&self.original_path(take)).is_some()
+            && good(&wav).is_some_and(|meta| meta.len() == entry.wav_bytes)
+            && hound::WavReader::open(wav).is_ok_and(|reader| reader.duration() > 0)
+    }
+
     pub fn original_path(&self, take: &Take) -> PathBuf {
         self.path(&take.id, "script")
     }
@@ -118,6 +191,18 @@ impl TakeStore {
         original: &str,
         srt: Option<&str>,
     ) -> Result<Take> {
+        self.save_with_replay(request, artifact, source, original, srt, None)
+    }
+
+    fn save_with_replay(
+        &self,
+        request: &Request,
+        artifact: Artifact,
+        source: SourceKind,
+        original: &str,
+        srt: Option<&str>,
+        replay_key: Option<String>,
+    ) -> Result<Take> {
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let take = Take {
             id: format!("{timestamp:020}-{}", std::process::id()),
@@ -136,6 +221,10 @@ impl TakeStore {
             duration: artifact.duration_seconds,
             has_subtitles: srt.is_some(),
             source: Some(source),
+            replay: replay_key.map(|key| ReplayEntry {
+                key,
+                wav_bytes: artifact.wav.len() as u64,
+            }),
         };
         let audio = self.wav(&take);
         let mut created = Vec::new();
@@ -222,6 +311,7 @@ fn render_audition(
 enum WorkerMessage {
     SlideVideo(Box<SlideVideoJob>),
     Generate(Job),
+    ReadSection(Request, oneshot::Sender<Result<ReaderTake>>),
     Audition(AuditionJob),
     Enroll {
         path: PathBuf,
@@ -251,6 +341,59 @@ fn synthesize(
         .synthesize(request)
 }
 
+fn read_section(
+    store: &TakeStore,
+    request: Request,
+    fixture: Option<Synthesizer>,
+    backend: &mut Option<Backend>,
+    index: &mut Option<HashMap<String, Take>>,
+) -> Result<ReaderTake> {
+    let dict = dictionary::Dictionary::load(store.root())?;
+    if fixture.is_none() && backend.is_none() {
+        *backend = Some(Backend::from_env()?);
+    }
+    let resolve = |backend: &Option<Backend>| {
+        if fixture.is_some() {
+            Some(([1; 32], [2; 32]))
+        } else {
+            backend.as_ref()?.replay_revisions(&request)
+        }
+    };
+    let revisions = resolve(backend);
+    let mut effective = request.clone();
+    effective.text = dict.apply(&request.text).trim().to_owned();
+    effective.validate()?;
+    let key = revisions
+        .and_then(|revision| section_key(&request, &effective.text, revision, fixture.is_some()));
+    if let Some(key) = &key
+        && let Some(take) = index.get_or_insert_with(|| store.replay_index()).get(key)
+        && store.can_replay(take)
+    {
+        return Ok(ReaderTake {
+            take: take.clone(),
+            fresh: false,
+        });
+    }
+
+    let artifact = synthesize(backend, fixture, effective)?;
+    // If assets were changed during generation, do not index that result.
+    let key = key.filter(|_| revisions == resolve(backend));
+    let take = store.save_with_replay(
+        &request,
+        artifact,
+        SourceKind::Text,
+        &request.text,
+        None,
+        key.clone(),
+    )?;
+    if let Some(key) = key {
+        index
+            .get_or_insert_with(|| store.replay_index())
+            .insert(key, take.clone());
+    }
+    Ok(ReaderTake { take, fresh: true })
+}
+
 #[derive(Clone)]
 pub struct StudioWorker(mpsc::Sender<WorkerMessage>);
 
@@ -270,9 +413,23 @@ impl StudioWorker {
             .name("vie-synthesis".into())
             .spawn(move || {
                 let mut backend = None;
+                let mut replay_index = None;
                 while let Ok(message) = rx.recv() {
                     let job = match message {
                         WorkerMessage::Generate(job) => job,
+                        WorkerMessage::ReadSection(request, response) => {
+                            let result = TakeStore::open().and_then(|store| {
+                                read_section(
+                                    &store,
+                                    request,
+                                    fixture,
+                                    &mut backend,
+                                    &mut replay_index,
+                                )
+                            });
+                            let _ = response.send(result);
+                            continue;
+                        }
                         WorkerMessage::Audition(job) => {
                             let outcome = render_audition(job.request, &job.cancel, |request| {
                                 synthesize(&mut backend, fixture, request)
@@ -422,6 +579,14 @@ impl StudioWorker {
                 cancel,
                 result,
             }))
+            .map_err(|_| anyhow!("The synthesis worker stopped"))?;
+        Ok(receiver)
+    }
+
+    pub fn read_section(&self, request: Request) -> Result<oneshot::Receiver<Result<ReaderTake>>> {
+        let (result, receiver) = oneshot::channel();
+        self.0
+            .send(WorkerMessage::ReadSection(request, result))
             .map_err(|_| anyhow!("The synthesis worker stopped"))?;
         Ok(receiver)
     }
@@ -615,5 +780,101 @@ mod tests {
         assert!(!store.original_path(&take).exists());
         assert!(store.load().unwrap().is_empty());
         assert!(!valid_id("../outside"));
+    }
+}
+
+#[cfg(test)]
+mod reader_replay_tests {
+    use super::*;
+    use crate::backend::Engine;
+
+    fn fixture(_: Request) -> Result<Artifact> {
+        let mut wav = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 24_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(&mut wav, spec)?;
+        writer.write_sample(123i16)?;
+        writer.finalize()?;
+        Ok(Artifact {
+            wav: wav.into_inner(),
+            duration_seconds: 1.0 / 24_000.0,
+            sample_rate: 24_000,
+        })
+    }
+
+    #[test]
+    fn replay_reuses_unchanged_sections_and_regenerates_changed_or_deleted_audio() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = TakeStore {
+            root: dir.path().to_owned(),
+        };
+        let mut backend = None;
+        let base = Engine::Supertonic.smoke_request();
+        let first = Request {
+            text: "Tiếng Việt 🎧".into(),
+            ..base.clone()
+        };
+        let second = Request {
+            text: "Chương hai".into(),
+            ..base.clone()
+        };
+        let mut read = |request, index: &mut Option<HashMap<String, Take>>| {
+            read_section(&store, request, Some(fixture), &mut backend, index)
+        };
+        let mut index = None;
+        let a = read(first.clone(), &mut index)?;
+        let b = read(second.clone(), &mut index)?;
+        assert!(a.fresh && b.fresh);
+        assert_eq!(store.load()?.len(), 2);
+
+        // A new worker/index can discover previous playback takes.
+        index = None;
+        let again = read(first.clone(), &mut index)?;
+        assert!(!again.fresh);
+        assert_eq!(again.take.id, a.take.id);
+        let edited = Request {
+            text: "Tiếng Việt đã sửa 🎧".into(),
+            ..first.clone()
+        };
+        assert!(read(edited, &mut index)?.fresh);
+        assert_eq!(read(second.clone(), &mut index)?.take.id, b.take.id);
+        let voice = Engine::Supertonic
+            .voices()
+            .iter()
+            .find(|voice| voice.id != first.voice)
+            .unwrap();
+        assert!(
+            read(
+                Request {
+                    voice: voice.id.into(),
+                    ..first.clone()
+                },
+                &mut index
+            )?
+            .fresh
+        );
+        assert!(
+            read(
+                Request {
+                    speed: 1.25,
+                    ..first.clone()
+                },
+                &mut index
+            )?
+            .fresh
+        );
+
+        store.remove(&a.take)?;
+        let new = read(first, &mut index)?;
+        assert!(new.fresh);
+        assert_ne!(new.take.id, a.take.id);
+        let path = store.wav(&b.take);
+        fs::write(&path, vec![0; fs::metadata(&path)?.len() as usize])?;
+        assert!(read(second, &mut index)?.fresh);
+        Ok(())
     }
 }
