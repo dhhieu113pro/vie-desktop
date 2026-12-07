@@ -13,7 +13,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
-use crate::backend::Engine;
+use crate::backend::{Engine, EngineNotReady};
 
 const CATALOG: &str = "https://termux.io.vn/tts-engine/v1.json";
 const RELEASE_PREFIX: &str = "/dhhieu113pro/dhhieu113pro.github.io/releases/download/";
@@ -41,7 +41,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             !self.cancelled.load(Ordering::Relaxed),
             "Download cancelled."
@@ -133,15 +133,10 @@ impl Roots {
 
     pub fn resolve(&self, engine: Engine) -> (Source, PathBuf) {
         let present = |p: &Path| p.join(engine.required_model_file()).is_file();
-        if let Some(root) = &self.configured {
-            return (
-                if present(root) {
-                    Source::Configured
-                } else {
-                    Source::Missing
-                },
-                root.clone(),
-            );
+        if let Some(root) = &self.configured
+            && present(root)
+        {
+            return (Source::Configured, root.clone());
         }
         let managed = self.managed(engine);
         if self.managed_pack(engine) == ManagedPack::Ready {
@@ -155,6 +150,16 @@ impl Roots {
 
     pub fn has_override(&self) -> bool {
         self.configured.is_some()
+    }
+
+    pub fn readiness_issue(&self, engine: Engine) -> Option<EngineNotReady> {
+        if self.resolve(engine).0 == Source::Missing {
+            Some(EngineNotReady::Model)
+        } else if runtime_missing(engine).is_some() {
+            Some(EngineNotReady::Runtime)
+        } else {
+            None
+        }
     }
 }
 
@@ -170,11 +175,11 @@ pub fn runtime_missing(engine: Engine) -> Option<&'static str> {
 }
 
 #[derive(Debug, Deserialize)]
-struct ArchiveSpec {
+pub(crate) struct ArchiveSpec {
     #[serde(deserialize_with = "parse_url")]
-    url: Url,
-    bytes: u64,
-    sha256: String,
+    pub(crate) url: Url,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -219,7 +224,7 @@ fn archive_origin(spec: &ArchiveSpec, engine: Engine, part: &str) -> Result<()> 
     Ok(())
 }
 
-fn client() -> Result<Client> {
+pub(crate) fn client() -> Result<Client> {
     Ok(Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(20))
@@ -237,10 +242,11 @@ fn client() -> Result<Client> {
                     )
                 ),
                 Some("termux.io.vn") => url.host_str() == Some("termux.io.vn"),
+                Some("files.pythonhosted.org") => url.host_str() == Some("files.pythonhosted.org"),
                 _ => false,
             };
             if attempt.previous().len() >= 5 || !allowed_origin(url) || !redirect_allowed {
-                attempt.error("Rejected model download redirect")
+                attempt.error("Rejected download redirect")
             } else {
                 attempt.follow()
             }
@@ -272,7 +278,7 @@ fn get_catalog(client: &Client, engine: Engine) -> Result<Pack> {
     Ok(pack)
 }
 
-fn stream_verified(
+pub(crate) fn stream_verified(
     mut input: impl Read,
     mut file: impl Write,
     spec: &ArchiveSpec,
@@ -297,12 +303,12 @@ fn stream_verified(
     ensure!(total == spec.bytes, "Archive was shorter than advertised.");
     ensure!(
         format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&spec.sha256),
-        "Engine archive checksum mismatch."
+        "Archive checksum mismatch."
     );
     Ok(())
 }
 
-fn safe_component(part: &str) -> bool {
+pub(crate) fn safe_component(part: &str) -> bool {
     !part.is_empty()
         && part != "."
         && part != ".."
@@ -450,10 +456,6 @@ pub(crate) fn replay_revisions(root: &Path) -> Option<([u8; 32], [u8; 32])> {
 }
 
 pub fn install(roots: &Roots, engine: Engine, progress: &Progress) -> Result<PathBuf> {
-    ensure!(
-        !roots.has_override(),
-        "Unset VIE_MODELS_DIR before installing app-managed models."
-    );
     let output = roots.managed(engine);
     ensure!(
         roots.managed_pack(engine) == ManagedPack::Vacant,
@@ -516,10 +518,6 @@ pub fn install(roots: &Roots, engine: Engine, progress: &Progress) -> Result<Pat
 }
 
 pub fn remove_managed(roots: &Roots, engine: Engine) -> Result<()> {
-    ensure!(
-        !roots.has_override(),
-        "Externally configured models are not removed by Vie."
-    );
     ensure!(
         roots.managed_pack(engine).can_remove(),
         "Refusing to delete a model not installed by Vie."
@@ -683,23 +681,34 @@ mod tests {
             configured: Some(tmp.path().join("external")),
             ..roots
         };
-        assert_eq!(external.resolve(engine).0, Source::Missing);
-        assert!(remove_managed(&external, engine).is_err());
-        let roots = Roots {
-            configured: None,
-            ..external
-        };
-        assert!(roots.managed(engine).is_dir());
-        let foreign = roots.managed(Engine::Turbo);
+        let configured_root = external.configured.as_ref().unwrap();
+        let configured_turbo = configured_root.join(Engine::Turbo.required_model_file());
+        fs::create_dir_all(configured_turbo.parent().unwrap()).unwrap();
+        fs::write(&configured_turbo, b"configured Turbo").unwrap();
+        assert_eq!(
+            external.resolve(Engine::Turbo),
+            (Source::Configured, configured_root.clone())
+        );
+        assert_eq!(
+            external.resolve(Engine::Supertonic),
+            (Source::Missing, external.managed(Engine::Supertonic))
+        );
+        fs::write(managed.join(engine.required_model_file()), b"model").unwrap();
+        assert_eq!(
+            external.resolve(engine),
+            (Source::Installed, managed.clone())
+        );
+        let foreign = external.managed(Engine::Turbo);
         fs::create_dir_all(&foreign).unwrap();
         fs::write(foreign.join(MARKER), engine.model_id()).unwrap();
-        assert_eq!(roots.managed_pack(Engine::Turbo), ManagedPack::Blocked);
-        assert!(remove_managed(&roots, Engine::Turbo).is_err());
-        remove_managed(&roots, engine).unwrap();
+        assert_eq!(external.managed_pack(Engine::Turbo), ManagedPack::Blocked);
+        assert!(remove_managed(&external, Engine::Turbo).is_err());
+        remove_managed(&external, engine).unwrap();
         assert!(foreign.is_dir());
-        assert!(!roots.managed(engine).exists());
-        assert_eq!(roots.managed_pack(engine), ManagedPack::Vacant);
-        assert!(roots.developer.is_dir());
+        assert!(!external.managed(engine).exists());
+        assert_eq!(external.managed_pack(engine), ManagedPack::Vacant);
+        assert_eq!(external.resolve(engine).0, Source::Developer);
+        assert!(configured_turbo.is_file());
     }
 
     #[cfg(unix)]

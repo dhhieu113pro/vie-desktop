@@ -61,15 +61,32 @@ pub fn ffprobe(
     Ok(output)
 }
 
-fn run(
-    mut command: Command,
+pub(super) fn run(
+    command: Command,
     name: &str,
     dir: &Path,
     stdout: Stdio,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<()> {
+    run_with_poll(command, name, dir, stdout, cancel, timeout, || {})
+}
+
+pub(super) fn run_with_poll(
+    mut command: Command,
+    name: &str,
+    dir: &Path,
+    stdout: Stdio,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    mut poll: impl FnMut(),
+) -> Result<()> {
     check(cancel)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     let mut log = tempfile::tempfile_in(dir)?;
     let mut child = command
         .current_dir(dir)
@@ -89,8 +106,14 @@ fn run(
             return Err(error);
         }
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(60)),
+            Ok(Some(status)) => {
+                poll();
+                break status;
+            }
+            Ok(None) => {
+                poll();
+                std::thread::sleep(Duration::from_millis(60));
+            }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();

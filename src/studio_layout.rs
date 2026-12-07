@@ -2,7 +2,11 @@ use super::*;
 use crate::voice_catalog::{self, VoiceFilter};
 use gpui_kit::{
     assets::IconName,
-    component::{Icon, Selectable, input::Input},
+    component::{
+        Icon, Selectable,
+        input::Input,
+        menu::{DropdownMenu, PopupMenuItem},
+    },
 };
 
 impl Studio {
@@ -122,59 +126,156 @@ impl Studio {
         navigation
     }
 
-    pub(super) fn engine_control(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn engine_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let studio = cx.entity().downgrade();
+        let selected = self.engine;
+        let label = self.tr("Bộ máy", "Engine");
+        let manage = self.tr("Quản lý bộ máy", "Manage engines");
+        let not_installed = self.tr("Chưa cài đặt", "Not installed");
+        let missing_runtime = self.tr("Thiếu thư viện", "Runtime missing");
+        let current = if self
+            .model_roots()
+            .is_some_and(|roots| roots.readiness_issue(selected).is_none())
+        {
+            selected.label()
+        } else {
+            self.tr("Chọn bộ máy", "Choose engine")
+        };
         Button::new("toggle-engine")
             .outline()
             .icon(IconName::Layers)
-            .label(self.engine.label())
+            .label(current)
             .dropdown_caret(true)
-            .aria_expanded(self.engine_picker_open)
-            .accessibility_label(format!(
-                "{}: {}",
-                self.tr("Bộ máy", "Engine"),
-                self.engine.label()
-            ))
+            .accessibility_label(format!("{label}: {current}"))
             .disabled(self.busy)
-            .on_click(cx.listener(|state, _, _, cx| {
-                state.engine_picker_open = !state.engine_picker_open;
-                cx.notify();
-            }))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                let roots = studio
+                    .upgrade()
+                    .and_then(|studio| studio.read(cx).model_roots());
+                for engine in Engine::ALL {
+                    let issue = roots.as_ref().map_or(Some(EngineNotReady::Model), |roots| {
+                        roots.readiness_issue(engine)
+                    });
+                    let name = match issue {
+                        Some(EngineNotReady::Model) => {
+                            format!("{} · {not_installed}", engine.label())
+                        }
+                        Some(EngineNotReady::Runtime) => {
+                            format!("{} · {missing_runtime}", engine.label())
+                        }
+                        None => engine.label().to_owned(),
+                    };
+                    let studio = studio.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(issue.is_none() && selected == engine)
+                            .disabled(issue.is_some())
+                            .on_click(move |_, window, cx| {
+                                studio
+                                    .update(cx, |state, cx| {
+                                        if state.model_roots().is_some_and(|roots| {
+                                            roots.readiness_issue(engine).is_none()
+                                        }) {
+                                            state.set_engine(engine, window, cx);
+                                        }
+                                    })
+                                    .ok();
+                            }),
+                    );
+                }
+                let studio = studio.clone();
+                menu.accessibility_label(label).separator().item(
+                    PopupMenuItem::new(manage)
+                        .icon(IconName::Settings)
+                        .on_click(move |_, window, cx| {
+                            studio
+                                .update(cx, |state, cx| {
+                                    if state.dub.editor.is_some() {
+                                        if state.save_dub_project(cx).is_none() {
+                                            return;
+                                        }
+                                        state.dismiss_dub_editor();
+                                        window.close_dialog(cx);
+                                    }
+                                    state.audition.stop();
+                                    state.ai.open = false;
+                                    state.page = Page::Setup;
+                                    cx.notify();
+                                })
+                                .ok();
+                        }),
+                )
+            })
     }
 
-    pub(super) fn engine_options(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let border = cx.theme().border;
-        let mut models = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .px_5()
-            .py_2()
-            .border_b_1()
-            .border_color(border);
-        for (i, &engine) in Engine::ALL.iter().enumerate() {
-            let button = Button::new(("engine", i))
-                .label(engine.label())
-                .disabled(self.busy)
-                .on_click(
-                    cx.listener(move |state, _, window, cx| state.set_engine(engine, window, cx)),
-                );
-            models = models.child(if self.engine == engine {
-                button.primary()
-            } else {
-                button.outline()
-            });
+    pub(super) fn appearance_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let studio = cx.entity().downgrade();
+        let selected = self.appearance;
+        let (icon, current) = self.appearance_option(selected);
+        let options = Appearance::ALL.map(|theme| (theme, self.appearance_option(theme)));
+        let label = self.tr("Giao diện", "Appearance");
+        Button::new("toggle-appearance")
+            .outline()
+            .icon(icon)
+            .label(current)
+            .dropdown_caret(true)
+            .accessibility_label(format!("{label}: {current}"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (theme, (icon, name)) in options {
+                    let studio = studio.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .icon(icon)
+                            .checked(selected == theme)
+                            .on_click(move |_, window, cx| {
+                                studio
+                                    .update(cx, |state, cx| state.set_appearance(theme, window, cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                menu.accessibility_label(label)
+            })
+    }
+
+    pub(super) fn appearance_option(&self, theme: Appearance) -> (IconName, &'static str) {
+        match theme {
+            Appearance::System => (IconName::Monitor, self.tr("Hệ thống", "System")),
+            Appearance::Light => (IconName::Sun, self.tr("Sáng", "Light")),
+            Appearance::Dark => (IconName::Moon, self.tr("Tối", "Dark")),
         }
-        models.child(
-            Button::new("manage-engines")
-                .ghost()
-                .icon(IconName::Settings)
-                .label(self.tr("Quản lý bộ máy", "Manage engines"))
-                .on_click(cx.listener(|state, _, _, cx| {
-                    state.engine_picker_open = false;
-                    state.audition.stop();
-                    state.page = Page::Setup;
-                    cx.notify();
-                })),
-        )
+    }
+
+    pub(super) fn interface_language_control(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let studio = cx.entity().downgrade();
+        let selected = self.english;
+        let label = self.tr("Ngôn ngữ giao diện", "Interface language");
+        let current = self.tr("Tiếng Việt", "English");
+        Button::new("toggle-language")
+            .outline()
+            .label(self.tr("VI", "EN"))
+            .dropdown_caret(true)
+            .accessibility_label(format!("{label}: {current}"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (english, name) in [(false, "Tiếng Việt"), (true, "English")] {
+                    let studio = studio.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(selected == english)
+                            .on_click(move |_, _, cx| {
+                                studio
+                                    .update(cx, |state, cx| {
+                                        state.set_interface_language(english, cx)
+                                    })
+                                    .ok();
+                            }),
+                    );
+                }
+                menu.accessibility_label(label)
+            })
     }
 
     pub(super) fn generate_button(&self, cx: &mut Context<Self>) -> Button {
@@ -191,7 +292,7 @@ impl Studio {
                 self.tr("Tạo giọng đọc", "Generate speech")
             })
             .disabled(disabled)
-            .on_click(cx.listener(|s, _, _, cx| s.generate(cx)))
+            .on_click(cx.listener(|s, _, window, cx| s.generate(window, cx)))
     }
 
     pub(super) fn cit_studio(

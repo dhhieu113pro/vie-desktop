@@ -3,7 +3,7 @@ use std::{
     fs::{self, File},
     io::Write as _,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,7 +15,7 @@ use vie_shared::{ReplayInput, replay_key};
 
 use crate::{
     backend::{Artifact, Backend, Request},
-    batch, compose, dialogue, dictionary, subtitles,
+    batch, compose, dialogue, dictionary, generation, subtitles,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -270,7 +270,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 enum Operation {
-    Single,
+    Single(Option<Arc<generation::Progress>>),
     Captioned,
     Dialogue(dialogue::Job, SourceKind),
     Subtitles(subtitles::Job, String),
@@ -320,6 +320,8 @@ enum WorkerMessage {
         response: oneshot::Sender<Result<crate::custom_voices::Voice>>,
     },
     Evict(oneshot::Sender<()>),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    SetInferenceDevice(bool, oneshot::Sender<()>),
 }
 
 type Synthesizer = fn(Request) -> Result<Artifact>;
@@ -329,7 +331,19 @@ fn synthesize(
     fixture: Option<Synthesizer>,
     request: Request,
 ) -> Result<Artifact> {
+    synthesize_with_progress(backend, fixture, request, None)
+}
+
+fn synthesize_with_progress(
+    backend: &mut Option<Backend>,
+    fixture: Option<Synthesizer>,
+    request: Request,
+    progress: Option<&generation::Progress>,
+) -> Result<Artifact> {
     if let Some(fixture) = fixture {
+        if let Some(progress) = progress {
+            progress.generating(false);
+        }
         return fixture(request);
     }
     if backend.is_none() {
@@ -338,7 +352,7 @@ fn synthesize(
     backend
         .as_mut()
         .expect("backend initialized")
-        .synthesize(request)
+        .synthesize_with_progress(request, progress)
 }
 
 fn read_section(
@@ -487,19 +501,43 @@ impl StudioWorker {
                             let _ = done.send(());
                             continue;
                         }
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        WorkerMessage::SetInferenceDevice(prefer_gpu, done) => {
+                            // The worker owns model sessions. Finish existing
+                            // work before releasing and changing providers.
+                            backend = None;
+                            crate::backend::set_inference_device(prefer_gpu);
+                            let _ = done.send(());
+                            continue;
+                        }
                     };
                     let outcome = (|| -> Result<Take> {
                         let store = TakeStore::open()?;
                         let dict = dictionary::Dictionary::load(store.root())?;
+                        let progress = match &job.operation {
+                            Operation::Single(progress) => progress.clone(),
+                            _ => None,
+                        };
                         let mut say = |mut request: Request| -> Result<Artifact> {
                             if let std::borrow::Cow::Owned(text) = dict.apply(&request.text) {
                                 request.text = text;
                             }
-                            synthesize(&mut backend, fixture, request)
+                            synthesize_with_progress(
+                                &mut backend,
+                                fixture,
+                                request,
+                                progress.as_deref(),
+                            )
                         };
                         match job.operation {
-                            Operation::Single => {
+                            Operation::Single(_) => {
+                                if let Some(progress) = &progress {
+                                    progress.check_cancelled()?;
+                                }
                                 let audio = say(job.request.clone())?;
+                                if let Some(progress) = progress {
+                                    progress.saving()?;
+                                }
                                 store.save(
                                     &job.request,
                                     audio,
@@ -549,6 +587,15 @@ impl StudioWorker {
         Ok(Self(tx))
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn set_inference_device(&self, prefer_gpu: bool) -> Result<oneshot::Receiver<()>> {
+        let (done, receiver) = oneshot::channel();
+        self.0
+            .send(WorkerMessage::SetInferenceDevice(prefer_gpu, done))
+            .map_err(|_| anyhow!("The synthesis worker stopped"))?;
+        Ok(receiver)
+    }
+
     pub fn enroll(
         &self,
         path: PathBuf,
@@ -592,7 +639,15 @@ impl StudioWorker {
     }
 
     pub fn render(&self, request: Request) -> Result<oneshot::Receiver<Result<Take>>> {
-        self.submit(request, Operation::Single)
+        self.submit(request, Operation::Single(None))
+    }
+
+    pub fn render_with_progress(
+        &self,
+        request: Request,
+        progress: Arc<generation::Progress>,
+    ) -> Result<oneshot::Receiver<Result<Take>>> {
+        self.submit(request, Operation::Single(Some(progress)))
     }
 
     pub fn captioned(&self, request: Request) -> Result<oneshot::Receiver<Result<Take>>> {

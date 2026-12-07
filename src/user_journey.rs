@@ -73,6 +73,15 @@ impl Journey {
         assert!(self.app.read(|cx| self.studio.read(cx).page == page));
     }
 
+    fn select_fixture_engine(&mut self, engine: Engine) {
+        self.app
+            .update_window(self.window, |_, window, app| {
+                self.studio
+                    .update(app, |studio, cx| studio.set_engine(engine, window, cx));
+            })
+            .unwrap();
+    }
+
     fn text<T: 'static>(&mut self, input: impl FnOnce(&Studio) -> &Entity<T>, value: &str) {
         let id = self.app.read(|cx| input(self.studio.read(cx)).entity_id());
         self.app
@@ -206,15 +215,13 @@ fn offline_user_journey() {
     assert_eq!(j.read(|s, _| s.voice), "minh_quan_pro");
     j.click("faster");
     assert_eq!(j.read(|s, _| s.speed), 100, "Turbo uses fixed speed");
-    j.click("toggle-engine");
-    j.click(("engine", 1usize));
+    j.select_fixture_engine(Engine::Kokoro);
     assert!(j.read(|s, _| s.engine == Engine::Kokoro));
     j.click("faster");
     assert!(j.read(|s, _| s.speed) > 100);
     j.click("normal-speed");
     assert_eq!(j.read(|s, _| s.speed), 100);
-    j.click("toggle-engine");
-    j.click(("engine", 0usize));
+    j.select_fixture_engine(Engine::Turbo);
     j.generate("generate", 1);
     let studio_take = j.read(|s, _| s.selected.as_ref().unwrap().id.clone());
     let wav = dir.join("studio.wav");
@@ -253,10 +260,7 @@ fn offline_user_journey() {
     j.app
         .update_window(j.window, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(
-                window.find(("download-model", index)).disabled(),
-                Some(true)
-            );
+            assert!(window.try_find(("download-model", index)).is_none());
             assert_ne!(window.find(("remove-model", index)).disabled(), Some(true));
             assert_eq!(
                 window.find(("download-model", kokoro)).disabled(),
@@ -328,7 +332,19 @@ fn offline_user_journey() {
     println!("05 DIALOGUE: typed a script, added a speaker, generated and saved joined audio");
 
     j.visit(Page::Subtitles);
+    j.click("add-dub-project");
     j.open("choose-dub-source", Some(&video));
+    j.until(
+        || {
+            j.read(|s, _| {
+                s.dub
+                    .editor
+                    .as_ref()
+                    .is_some_and(|project| project.video.is_some())
+            })
+        },
+        "source video did not load",
+    );
     j.open("open-srt", Some(&caption));
     j.until(
         || j.read(|s, cx| !s.subtitle_text.read(cx).value().is_empty()),
@@ -337,6 +353,11 @@ fn offline_user_journey() {
     j.generate("generate-srt", 1);
     j.save_as("export-srt", &dir.join("adjusted.srt"));
     j.save_as("video-export", &dir.join("dubbed.mp4"));
+    j.until(
+        || j.read(|s, _| !s.busy),
+        "dubbed video export did not finish",
+    );
+    j.click("cancel-dub-project");
     println!(
         "06 SUBTITLES AND DUB: selected source MP4, imported SRT, generated and exported captioned MP4"
     );

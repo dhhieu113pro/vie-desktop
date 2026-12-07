@@ -16,13 +16,7 @@ pub enum Appearance {
 }
 
 impl Appearance {
-    pub fn next(self) -> Self {
-        match self {
-            Self::System => Self::Light,
-            Self::Light => Self::Dark,
-            Self::Dark => Self::System,
-        }
-    }
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 }
 
 #[derive(Deserialize, Serialize)]
@@ -30,6 +24,7 @@ impl Appearance {
 pub struct Preferences {
     pub english: bool,
     pub appearance: Appearance,
+    pub prefer_gpu: bool,
     pub engine: Engine,
     pub voice: String,
     pub language: String,
@@ -42,6 +37,7 @@ impl Default for Preferences {
         Self {
             english: false,
             appearance: Appearance::System,
+            prefer_gpu: true,
             engine,
             voice: engine.default_voice().into(),
             language: engine.default_language().into(),
@@ -102,9 +98,9 @@ mod tests {
         ] {
             let prefs: Preferences = serde_json::from_str(json).unwrap();
             assert!(prefs.english);
+            assert!(prefs.prefer_gpu);
             assert_eq!(prefs.appearance, Appearance::System);
         }
-        assert_eq!(Appearance::System.next().next().next(), Appearance::System);
     }
 
     #[test]
@@ -113,6 +109,7 @@ mod tests {
         let prefs = Preferences {
             english: true,
             appearance: Appearance::Dark,
+            prefer_gpu: false,
             voice: "unknown".into(),
             language: "en".into(),
             speed: 525,
@@ -122,6 +119,7 @@ mod tests {
         let read = Preferences::read(temp.path());
         assert!(read.english);
         assert_eq!(read.appearance, Appearance::Dark);
+        assert!(!read.prefer_gpu);
         assert_eq!(read.engine, Engine::Turbo);
         assert_eq!(read.voice(), read.engine.default_voice());
         assert_eq!(read.language(), read.engine.default_language());

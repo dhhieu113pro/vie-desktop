@@ -56,6 +56,10 @@ fn local_input(path: &Path, extensions: &[&str], max_bytes: u64) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn check_video_source(video: &Path) -> Result<()> {
+    local_input(video, &["mp4", "mov"], MAX_SOURCE_BYTES)
+}
+
 fn video_duration(video: &Path, scratch: &Path, cancel: &AtomicBool) -> Result<f64> {
     let mut args = Vec::new();
     add(&mut args, LOCAL);
@@ -101,7 +105,7 @@ pub fn export(
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         "Choose a new MP4 filename; existing files cannot be replaced here."
     );
-    local_input(video, &["mp4", "mov"], MAX_SOURCE_BYTES)?;
+    check_video_source(video)?;
     local_input(narration, &["wav"], 512 * 1024 * 1024)?;
     local_input(captions, &["srt"], 2 * 1024 * 1024)?;
     let wav = hound::WavReader::open(narration)?;

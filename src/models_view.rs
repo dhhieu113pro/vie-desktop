@@ -1,13 +1,18 @@
 use super::*;
 
 impl Studio {
-    pub(super) fn setup(&mut self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn setup(&mut self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
+        let tabs = self.setup_tabs(cx);
+        if self.ai.open {
+            return v_flex()
+                .gap_3()
+                .child(tabs)
+                .child(self.ai_router_panel(cx))
+                .into_any_element();
+        }
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let roots = self
-            .store
-            .as_ref()
-            .and_then(|store| models::Roots::from_env(store.root().to_owned()).ok());
+        let roots = self.model_roots();
         let mut view = v_flex().gap_3()
             .child(div().text_sm().text_color(muted).child(self.tr(
                 "Tải bộ máy và giọng chính thức. Văn bản và âm thanh vẫn ở trên máy.",
@@ -15,8 +20,8 @@ impl Studio {
             )));
         if roots.as_ref().is_some_and(models::Roots::has_override) {
             view = view.child(div().text_sm().text_color(muted).child(self.tr(
-                "Đang dùng VIE_MODELS_DIR. Bỏ biến này và khởi động lại để tải bản do Vie quản lý.",
-                "VIE_MODELS_DIR is set. Unset it and restart to use app-managed packs.",
+                "Vie dùng VIE_MODELS_DIR khi thư mục đó có mô hình phù hợp. Bạn có thể tải các bộ máy còn thiếu tại đây.",
+                "Vie uses VIE_MODELS_DIR for the engines found there. You can install missing engines here.",
             )));
         }
         for (index, &engine) in Engine::ALL.iter().enumerate() {
@@ -28,10 +33,7 @@ impl Studio {
                 .as_ref()
                 .map(|r| r.resolve(engine))
                 .unwrap_or_else(|| (models::Source::Missing, PathBuf::new()));
-            let managed = roots
-                .as_ref()
-                .filter(|r| !r.has_override())
-                .map(|r| r.managed_pack(engine));
+            let managed = roots.as_ref().map(|r| r.managed_pack(engine));
             let damaged = managed == Some(models::ManagedPack::Damaged);
             let path = if damaged {
                 roots
@@ -64,6 +66,34 @@ impl Studio {
                     Engine::Supertonic => "~373 MB",
                 }
             );
+            let changing_packs = self.busy || self.model_install.is_some() || self.model_remove;
+            let action = if managed.is_some_and(models::ManagedPack::can_remove) {
+                Some(
+                    Button::new(("remove-model", index))
+                        .outline()
+                        .label(if damaged {
+                            self.tr("Xóa bản tải bị lỗi", "Remove damaged pack")
+                        } else {
+                            self.tr("Xóa bản đã cài", "Remove installed pack")
+                        })
+                        .disabled(changing_packs || self.worker.is_none())
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            state.remove_model(engine, window, cx)
+                        })),
+                )
+            } else if source == models::Source::Missing {
+                Some(
+                    Button::new(("download-model", index))
+                        .primary()
+                        .label(self.tr("Tải và cài đặt", "Download and install"))
+                        .disabled(changing_packs || managed != Some(models::ManagedPack::Vacant))
+                        .on_click(
+                            cx.listener(move |state, _, _, cx| state.download_model(engine, cx)),
+                        ),
+                )
+            } else {
+                None
+            };
             let mut row = v_flex()
                 .p_3()
                 .gap_2()
@@ -80,48 +110,16 @@ impl Studio {
                                 .child(div().font_semibold().child(engine.label()))
                                 .child(div().text_sm().text_color(muted).child(summary)),
                         )
-                        .child(
-                            Button::new(("download-model", index))
-                                .primary()
-                                .label(self.tr("Tải và cài đặt", "Download and install"))
-                                .disabled(
-                                    managed != Some(models::ManagedPack::Vacant)
-                                        || self.busy
-                                        || self.model_install.is_some()
-                                        || self.model_remove
-                                        || source != models::Source::Missing,
-                                )
-                                .on_click(cx.listener(move |state, _, _, cx| {
-                                    state.download_model(engine, cx)
-                                })),
-                        ),
+                        .children(action),
                 );
-            if managed.is_some_and(models::ManagedPack::can_remove) {
-                row = row.child(
-                    Button::new(("remove-model", index))
-                        .outline()
-                        .label(if damaged {
-                            self.tr("Xóa bản tải bị lỗi", "Remove damaged pack")
-                        } else {
-                            self.tr("Xóa bản tải xuống", "Remove installed pack")
-                        })
-                        .disabled(
-                            self.busy
-                                || self.model_remove
-                                || self.model_install.is_some()
-                                || self.worker.is_none(),
-                        )
-                        .on_click(cx.listener(move |state, _, window, cx| {
-                            state.remove_model(engine, window, cx)
-                        })),
-                );
-            }
             if damaged {
                 row = row.child(div().text_sm().text_color(muted).child(self.tr(
                     "Xóa bản tải bị lỗi để có thể tải lại.",
                     "Remove the damaged pack before downloading it again.",
                 )));
-            } else if managed == Some(models::ManagedPack::Blocked) {
+            } else if managed == Some(models::ManagedPack::Blocked)
+                && source == models::Source::Missing
+            {
                 row = row.child(div().text_sm().text_color(muted).child(self.tr(
                     "Thư mục đích không khả dụng. Vie sẽ không thay thế tệp hiện có.",
                     "The install location is unavailable. Vie will not replace existing files.",
@@ -196,22 +194,10 @@ impl Studio {
             "ONNX Runtime and Turbo’s G2P library are installed separately. See the README.",
         )));
         let mut theme_buttons = h_flex().gap_2().flex_wrap();
-        for (index, (theme, label)) in [
-            (Appearance::System, self.tr("Hệ thống", "System")),
-            (Appearance::Light, self.tr("Sáng", "Light")),
-            (Appearance::Dark, self.tr("Tối", "Dark")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (index, theme) in Appearance::ALL.into_iter().enumerate() {
             let button = Button::new(("settings-theme", index))
-                .label(label)
-                .on_click(cx.listener(move |s, _, window, cx| {
-                    s.appearance = theme;
-                    appearance::apply(theme, window, cx);
-                    s.save_preferences();
-                    cx.notify();
-                }));
+                .label(self.appearance_option(theme).1)
+                .on_click(cx.listener(move |s, _, window, cx| s.set_appearance(theme, window, cx)));
             theme_buttons = theme_buttons.child(if self.appearance == theme {
                 button.primary()
             } else {
@@ -242,9 +228,7 @@ impl Studio {
                             let button = Button::new(("settings-language", index))
                                 .label(label)
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.english = english;
-                                    s.save_preferences();
-                                    cx.notify();
+                                    s.set_interface_language(english, cx);
                                 }));
                             if self.english == english {
                                 button.primary()
@@ -254,7 +238,9 @@ impl Studio {
                         }),
                 ),
             );
-        workspace::split(
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let settings = settings.child(self.cuda_settings(cx));
+        let settings = workspace::split(
             wide,
             4.,
             workspace::panel(
@@ -269,7 +255,12 @@ impl Studio {
                 view,
                 cx,
             ),
-        )
+        );
+        v_flex()
+            .gap_3()
+            .child(tabs)
+            .child(settings)
+            .into_any_element()
     }
 
     fn remove_model(&mut self, engine: Engine, window: &mut Window, cx: &mut Context<Self>) {
@@ -282,7 +273,7 @@ impl Studio {
         let Ok(roots) = models::Roots::from_env(store.root().to_owned()) else {
             return;
         };
-        if roots.has_override() || !roots.managed_pack(engine).can_remove() {
+        if !roots.managed_pack(engine).can_remove() {
             return;
         }
         self.model_remove = true;
@@ -340,9 +331,8 @@ impl Studio {
         if self.busy || self.model_install.is_some() || self.model_remove {
             return;
         }
-        let roots = match models::Roots::from_env(store.root().to_owned()) {
-            Ok(roots) if !roots.has_override() => roots,
-            _ => return,
+        let Ok(roots) = models::Roots::from_env(store.root().to_owned()) else {
+            return;
         };
         if roots.resolve(engine).0 != models::Source::Missing
             || roots.managed_pack(engine) != models::ManagedPack::Vacant
@@ -392,5 +382,103 @@ impl Studio {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(all(test, windows, feature = "ui-smoke"))]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+
+    #[::core::prelude::v1::test]
+    #[ignore = "requires scratch app data, a Turbo-only VIE_MODELS_DIR and runtime paths"]
+    fn setup_and_engine_picker_respect_model_availability() -> Result<()> {
+        assert!(std::env::var_os("VIE_DESKTOP_DATA_DIR").is_some());
+        let store = TakeStore::open()?;
+        let roots = models::Roots::from_env(store.root().to_owned())?;
+        assert_eq!(roots.resolve(Engine::Turbo).0, models::Source::Configured);
+        assert_eq!(roots.resolve(Engine::Kokoro).0, models::Source::Missing);
+        assert!(roots.readiness_issue(Engine::Turbo).is_none());
+        Preferences {
+            engine: Engine::Kokoro,
+            ..Preferences::default()
+        }
+        .write(store.root())?;
+
+        let supertonic = roots.managed(Engine::Supertonic);
+        let model = supertonic.join(Engine::Supertonic.required_model_file());
+        std::fs::create_dir_all(model.parent().unwrap())?;
+        std::fs::write(model, b"fixture")?;
+        std::fs::write(
+            supertonic.join(".vie-pack-v1"),
+            Engine::Supertonic.model_id(),
+        )?;
+
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            Some("Setup model actions test"),
+            gpui_kit::platform::current_platform(true).text_system(),
+        );
+        let (window, studio) = app.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1240.), px(1000.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut studio = Studio::new(window, cx);
+                        studio.page = Page::Setup;
+                        studio
+                    })
+                },
+            )
+            .unwrap()
+        });
+        app.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(studio.read(cx).engine, Engine::Turbo);
+            let index = |engine| Engine::ALL.iter().position(|&e| e == engine).unwrap();
+            assert!(
+                window
+                    .try_find(("remove-model", index(Engine::Turbo)))
+                    .is_none()
+            );
+            assert_ne!(
+                window
+                    .find(("download-model", index(Engine::Kokoro)))
+                    .disabled(),
+                Some(true)
+            );
+            assert_ne!(
+                window
+                    .find(("remove-model", index(Engine::Supertonic)))
+                    .disabled(),
+                Some(true)
+            );
+            window.click("toggle-engine", cx);
+        })
+        .unwrap();
+        app.simulate_keystrokes(window, "down down enter");
+        app.run_until_parked();
+        app.read(|cx| assert_eq!(studio.read(cx).engine, Engine::Supertonic));
+
+        app.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("page", Page::Studio as usize), cx);
+            window.click("toggle-engine", cx);
+        })
+        .unwrap();
+        app.simulate_keystrokes(window, "down down down enter");
+        app.run_until_parked();
+        app.read(|cx| assert!(studio.read(cx).page == Page::Setup));
+        Ok(())
     }
 }

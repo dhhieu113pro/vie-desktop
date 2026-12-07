@@ -7,13 +7,30 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use vie_core::{OrtEnv, kokoro, supertonic, vieneu};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
     Turbo,
     Kokoro,
     Supertonic,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub enum EngineNotReady {
+    Model,
+    Runtime,
+}
+
+impl std::fmt::Display for EngineNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Model => "The engine model is unavailable",
+            Self::Runtime => "The engine runtime is unavailable",
+        })
+    }
+}
+
+impl std::error::Error for EngineNotReady {}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Voice {
@@ -595,11 +612,27 @@ impl LoadedEngine {
 // Vie's pinned core creates the shared environment but does not expose a
 // telemetry setting. Opt out before creating any model session. ORT's C API
 // documents this call as disabling platform telemetry on supported builds.
+static LOCAL_RUNTIME: std::sync::OnceLock<Result<OrtEnv, String>> = std::sync::OnceLock::new();
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn inference_runtime_initialized() -> bool {
+    LOCAL_RUNTIME.get().is_some()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn set_inference_device(prefer_gpu: bool) {
+    crate::cuda_runtime::set_preference(prefer_gpu);
+    if let Some(Ok(runtime)) = LOCAL_RUNTIME.get() {
+        crate::cuda_runtime::configure_provider(runtime);
+    }
+}
+
 fn local_runtime() -> Result<OrtEnv> {
     use ort::AsPointer as _;
-    static LOCAL: std::sync::OnceLock<Result<OrtEnv, String>> = std::sync::OnceLock::new();
-    LOCAL
+    LOCAL_RUNTIME
         .get_or_init(|| {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            crate::runtime_privacy::activate_installed_cuda().map_err(|error| error.to_string())?;
             let runtime = OrtEnv::from_env()?;
             // SAFETY: env is the live ORT handle from the same pinned crate and
             // dynamic library as the function table. The status conversion owns
@@ -610,6 +643,8 @@ fn local_runtime() -> Result<OrtEnv> {
                 ))
             }
             .map_err(|error| format!("Disable ONNX Runtime telemetry: {error}"))?;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            crate::cuda_runtime::configure_provider(&runtime);
             Ok(runtime)
         })
         .clone()
@@ -692,27 +727,39 @@ impl Backend {
     }
 
     pub fn synthesize(&mut self, request: Request) -> Result<Artifact> {
+        self.synthesize_with_progress(request, None)
+    }
+
+    pub fn synthesize_with_progress(
+        &mut self,
+        request: Request,
+        progress: Option<&crate::generation::Progress>,
+    ) -> Result<Artifact> {
         request.validate()?;
         let (source, models_root) = self.roots.resolve(request.engine);
         if source == crate::models::Source::Missing {
-            bail!(
+            return Err(anyhow!(
                 "{} model not found at {}. Use Setup to install it or point VIE_MODELS_DIR at a model directory.",
                 request.engine.label(),
                 models_root.display()
-            );
+            )
+            .context(EngineNotReady::Model));
         }
         let revisions = Self::installed_revisions(source, &models_root);
         if self.loaded_revisions != revisions
             || self.loaded.as_ref().map(LoadedEngine::kind) != Some(request.engine)
             || self.loaded_root.as_ref() != Some(&models_root)
         {
+            if let Some(progress) = progress {
+                progress.loading();
+            }
             self.loaded = None;
             self.loaded_root = None;
             let ort = local_runtime().context(
                 "Initialize ONNX Runtime (set ORT_DYLIB_PATH to a compatible shared library before launching Vie)",
-            )?;
-            let loaded = match request.engine {
-                Engine::Turbo => vieneu::engine::Engine::load_with_ort(&models_root, ort)
+            ).context(EngineNotReady::Runtime)?;
+            let load = || match request.engine {
+                Engine::Turbo => vieneu::engine::Engine::load_with_ort(&models_root, ort.clone())
                     .map(|engine| LoadedEngine::Turbo(Box::new(engine))),
                 Engine::Kokoro => kokoro::KokoroEngine::load(&models_root.join("kokoro"), &ort)
                     .map(|engine| LoadedEngine::Kokoro(Box::new(engine))),
@@ -720,6 +767,13 @@ impl Backend {
                     supertonic::SupertonicEngine::load(&models_root.join("supertonic"), &ort)
                         .map(|engine| LoadedEngine::Supertonic(Box::new(engine)))
                 }
+            };
+            let loaded = match load() {
+                Err(_) if OrtEnv::gpu_enabled() => {
+                    OrtEnv::set_gpu(false);
+                    load()
+                }
+                result => result,
             }
             .map_err(anyhow::Error::msg)
             .with_context(|| {
@@ -728,12 +782,17 @@ impl Backend {
                     request.engine.label(),
                     models_root.display()
                 )
-            })?;
+            })
+            .context(EngineNotReady::Model)?;
             self.loaded = Some(loaded);
             self.loaded_root = Some(models_root.clone());
             self.loaded_revisions = revisions;
         }
 
+        if let Some(progress) = progress {
+            progress.generating(request.engine != Engine::Kokoro && OrtEnv::gpu_enabled());
+            progress.check_cancelled()?;
+        }
         let language = request.language.as_deref().filter(|code| *code != "auto");
         let text = request.text.trim();
         let voice = request.voice.as_str();
@@ -745,7 +804,14 @@ impl Backend {
                 } else {
                     engine.synthesize(text, voice, &models_root)
                 }
-                .map_err(anyhow::Error::msg)?;
+                .map_err(|message| {
+                    let error = anyhow::Error::msg(message);
+                    if crate::models::runtime_missing(Engine::Turbo) == Some("SEA_G2P_LIB") {
+                        error.context(EngineNotReady::Runtime)
+                    } else {
+                        error
+                    }
+                })?;
                 (pcm, vieneu::engine::EngineKind::Turbo.sample_rate())
             }
             Some(LoadedEngine::Kokoro(engine)) => (

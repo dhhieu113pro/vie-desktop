@@ -94,13 +94,6 @@ fn cit_workspace_smoke() {
                             studio.dialogue_text.update(cx, |text, cx| {
                                 text.set_value("[Linh]: Xin chào!\n[Nam]: Chào Linh.", window, cx)
                             });
-                            studio.subtitle_text.update(cx, |text, cx| {
-                                text.set_value(
-                                    "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nXin chào.",
-                                    window,
-                                    cx,
-                                )
-                            });
                             studio.document = Some(documents::Imported::render_fixture());
                             studio
                         })
@@ -112,7 +105,7 @@ fn cit_workspace_smoke() {
             (Page::Studio, "studio", "generate".into()),
             (Page::Batch, "batch", "run-batch".into()),
             (Page::Dialogue, "dialogue", "dialogue-add-speaker".into()),
-            (Page::Subtitles, "subtitles", "open-srt".into()),
+            (Page::Subtitles, "subtitles", "add-dub-project".into()),
             (Page::Documents, "documents", "open-document".into()),
             (Page::Lecture, "lecture", "lecture-open-outline".into()),
             (Page::Compose, "compose", "compose-add".into()),
@@ -160,10 +153,21 @@ fn cit_workspace_smoke() {
                         expected_takes = 2;
                     }
                     Page::Subtitles => {
+                        window.click("add-dub-project", app);
+                        entity.update(app, |studio, cx| {
+                            studio.subtitle_text.update(cx, |text, cx| {
+                                text.set_value(
+                                    "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nXin chào.",
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                        window.render_frame(app);
                         assert_ne!(window.find("generate-srt").disabled(), Some(true));
                         assert_ne!(window.find("choose-dub-source").disabled(), Some(true));
                         if english {
-                            window.click("generate-srt", app);
+                            entity.update(app, |studio, cx| studio.run_srt(cx));
                             expected_takes = 1;
                         }
                     }
@@ -303,6 +307,14 @@ fn cit_workspace_smoke() {
                     .unwrap()
                     .save(capture.join(format!("{layout}-{slug}.png")))
                     .unwrap();
+            }
+            if page == Page::Subtitles {
+                app.update_window(handle, |_, window, app| {
+                    window.render_frame(app);
+                    window.click("cancel-dub-project", app);
+                })
+                .unwrap();
+                app.run_until_parked();
             }
             println!("PASS {layout} / {slug}");
         }

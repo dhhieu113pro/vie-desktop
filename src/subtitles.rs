@@ -169,7 +169,7 @@ fn plain_vtt(source: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn stamp(ms: u64) -> String {
+pub(super) fn stamp(ms: u64) -> String {
     format!(
         "{:02}:{:02}:{:02},{:03}",
         ms / 3_600_000,

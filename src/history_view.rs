@@ -85,14 +85,12 @@ impl Studio {
                     "{} · {} · {:.1} s",
                     take.engine, voice_label, take.duration
                 )))
-                .child(div().text_sm().text_color(muted).child(self.tr(
-                    "Dùng thanh phát bên dưới để nghe hoặc xuất tệp.",
-                    "Use the player below to listen or export.",
-                )))
                 .child(
                     h_flex()
                         .gap_2()
                         .flex_wrap()
+                        .child(self.play_take_button(cx))
+                        .child(self.take_export_actions(cx))
                         .child(
                             Button::new(("restore", i))
                                 .outline()

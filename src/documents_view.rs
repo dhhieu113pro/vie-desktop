@@ -308,10 +308,10 @@ impl Studio {
                                 self.tr("Tạo giọng cho trang/phần", "Generate page/section audio"),
                             )
                             .disabled(!can_speak)
-                            .on_click(cx.listener(|state, _, _, cx| {
+                            .on_click(cx.listener(|state, _, window, cx| {
                                 if let Some(doc) = &state.document {
                                     let text = doc.text(state.document_page).to_owned();
-                                    state.generate_text(&text, cx);
+                                    state.generate_text(&text, window, cx);
                                 }
                             })),
                     )
@@ -607,7 +607,10 @@ impl Studio {
                         if result.fresh {
                             state.takes.insert(0, result.take);
                         }
-                        match audio.context("No take store").and_then(Playback::open) {
+                        match audio
+                            .context("No take store")
+                            .and_then(|path| Playback::open(path, false))
+                        {
                             Ok(playback) => {
                                 state.playback = Some(playback);
                                 state.watch_reading_section(token, cx);

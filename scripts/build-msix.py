@@ -2,7 +2,6 @@
 """Build a Windows x64 MSIX; --stage-only works without the Windows SDK."""
 
 import argparse
-import binascii
 import os
 from pathlib import Path
 import re
@@ -12,7 +11,6 @@ import subprocess
 import tempfile
 from xml.sax.saxutils import escape
 from zipfile import ZipFile
-import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = {"StoreLogo.png": 50, "Square150x150Logo.png": 150, "Square44x44Logo.png": 44}
@@ -40,33 +38,6 @@ def manifest(name, publisher, display_name, version):
     }
     return re.sub("|".join(map(re.escape, values)),
                   lambda m: escape(values[m[0]], {'"': "&quot;"}), template)
-
-
-def png_icon(size):
-    """A monochrome waveform, sampled at four subpixels per axis."""
-    def chunk(kind, data):
-        return (struct.pack(">I", len(data)) + kind + data
-                + struct.pack(">I", binascii.crc32(kind + data)))
-
-    def fg(x, y):
-        for i, height in enumerate((0.20, 0.38, 0.57, 0.38, 0.20)):
-            dx = abs(x - (0.24 + i * 0.13))
-            dy = max(0, abs(y - 0.5) - height / 2 + 0.034)
-            if dx * dx + dy * dy < 0.034 ** 2:
-                return True
-        return False
-
-    rows = bytearray()
-    for y in range(size):
-        rows.append(0)
-        for x in range(size):
-            count = sum(fg((x + (i + .5) / 4) / size, (y + (j + .5) / 4) / size)
-                        for i in range(4) for j in range(4))
-            rows.extend([23 + (247 - 23) * count // 16] * 3)
-    return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(rows))
-            + chunk(b"IEND", b""))
 
 
 def require_x64_pe(path, *, dll):
@@ -102,8 +73,8 @@ def stage(args, folder):
     (folder / "Assets").mkdir()
     (folder / "runtime").mkdir()
     (folder / "licenses").mkdir()
-    for filename, size in ASSETS.items():
-        (folder / "Assets" / filename).write_bytes(png_icon(size))
+    for filename in ASSETS:
+        shutil.copyfile(ROOT / "packaging/windows/Assets" / filename, folder / "Assets" / filename)
     shutil.copyfile(args.exe, folder / "vie-desktop.exe")
     for filename, path in runtime.items():
         shutil.copyfile(path, folder / "runtime" / filename)

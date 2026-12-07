@@ -1,6 +1,10 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 const APP_NAME: &str = "Vie Voices";
 
 mod about_view;
+mod ai_router;
+mod ai_router_view;
 mod appearance;
 mod audio_export;
 mod audio_export_view;
@@ -8,9 +12,14 @@ mod audition;
 mod backend;
 mod batch;
 mod clone_view;
+mod close_confirmation;
 mod compose;
 mod compose_project;
 mod compose_view;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod cuda_runtime;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod cuda_view;
 mod custom_voices;
 mod dialogue;
 mod dialogue_view;
@@ -19,26 +28,33 @@ mod dictionary_view;
 mod documents;
 mod documents_view;
 mod dubbing;
+mod dubbing_library;
+mod dubbing_projects;
 mod dubbing_view;
+mod generation;
 mod history_view;
+mod jobs_view;
 mod lecture;
 mod lecture_view;
 mod media;
 mod models;
 mod models_view;
 mod preferences;
+mod read_player;
 mod runtime_privacy;
 mod studio;
 mod studio_layout;
 mod subtitles;
 mod subtitles_view;
 mod text_import;
+mod translation;
 #[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
 mod ui_smoke;
 #[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
 mod user_journey;
 mod voice_catalog;
 mod workspace;
+mod youtube_import;
 
 use std::{
     fs::File,
@@ -53,11 +69,12 @@ use std::{
 use anyhow::{Result, anyhow};
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, StyledExt,
+        ActiveTheme, Disableable, StyledExt, WindowExt,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         h_flex,
         input::{InputEvent, InputState, Textarea, TextareaState},
+        notification::Notification,
         v_flex,
     },
     prelude::FluentBuilder,
@@ -65,7 +82,7 @@ use gpui_kit::{
 };
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
 
-use backend::{Engine, Request};
+use backend::{Engine, EngineNotReady, Request};
 use preferences::{Appearance, Preferences};
 use studio::{SourceKind, StudioWorker, Take, TakeStore};
 
@@ -91,8 +108,14 @@ struct Playback {
 }
 
 impl Playback {
-    fn open(path: PathBuf) -> Result<Self> {
-        Self::with_source(Decoder::try_from(File::open(path)?)?, false)
+    fn open(path: PathBuf, paused: bool) -> Result<Self> {
+        Self::with_source(Decoder::try_from(File::open(path)?)?, paused)
+    }
+
+    fn seek(&self, position: std::time::Duration) -> Result<()> {
+        self.sink
+            .try_seek(position)
+            .map_err(|error| anyhow!("Could not seek audio: {error}"))
     }
 
     fn from_wav(wav: Vec<u8>) -> Result<Self> {
@@ -121,6 +144,8 @@ struct Studio {
     page: Page,
     english: bool,
     appearance: Appearance,
+    ai: ai_router_view::RouterView,
+    prefer_gpu: bool,
     text: Entity<TextareaState>,
     batch_text: Entity<TextareaState>,
     dialogue_text: Entity<TextareaState>,
@@ -144,8 +169,9 @@ struct Studio {
     dictionary_editing: Option<usize>,
     subtitle_progress: Option<(Arc<dialogue::Progress>, usize)>,
     video_export: Option<Arc<AtomicBool>>,
-    dub_source: Option<PathBuf>,
+    dub: dubbing_library::Library,
     dub_choosing: bool,
+    youtube_download: Option<Arc<youtube_import::Progress>>,
     mp3_exporting: bool,
     dialogue_voices: std::collections::HashMap<String, &'static str>,
     dialogue_picker: Option<String>,
@@ -171,11 +197,12 @@ struct Studio {
     voice_filter: voice_catalog::VoiceFilter,
     inline_voice_page: Option<Page>,
     language_picker_open: bool,
-    engine_picker_open: bool,
     language: &'static str,
     speed: i32,
     store: Option<TakeStore>,
     model_install: Option<(Engine, Arc<models::Progress>)>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    cuda_install: Option<Arc<models::Progress>>,
     model_remove: bool,
     worker: Option<StudioWorker>,
     takes: Vec<Take>,
@@ -183,8 +210,14 @@ struct Studio {
     deleting: bool,
     selected: Option<Take>,
     playback: Option<Playback>,
+    playback_watch: Option<Task<()>>,
+    read_seek_slider: Entity<gpui_kit::component::slider::SliderState>,
+    read_scrub: Option<(String, f32)>,
+    read_slider_synced: Option<f32>,
     audition: audition::Audition,
     busy: bool,
+    generation: Option<Arc<generation::Progress>>,
+    generation_timings: generation::Timings,
     message: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -273,10 +306,23 @@ impl Studio {
             .ok();
         let lecture = lecture_view::Editor::new(window, cx, store.as_ref().map(TakeStore::root));
         let compose = compose_view::Editor::new(window, cx, store.as_ref().map(TakeStore::root));
-        let prefs = store
+        let mut prefs = store
             .as_ref()
             .map(|store| Preferences::read(store.root()))
             .unwrap_or_default();
+        if let Some(roots) = store
+            .as_ref()
+            .and_then(|store| models::Roots::from_env(store.root().to_owned()).ok())
+            && roots.readiness_issue(prefs.engine).is_some()
+            && let Some(engine) = Engine::ALL
+                .into_iter()
+                .find(|&engine| roots.readiness_issue(engine).is_none())
+        {
+            prefs.engine = engine;
+            prefs.voice = engine.default_voice().into();
+            prefs.language = engine.default_language().into();
+            prefs.speed = 100;
+        }
         let custom_voices = store
             .as_ref()
             .and_then(|store| custom_voices::list(store.root()).ok())
@@ -298,10 +344,28 @@ impl Studio {
                 cx.notify();
             }
         }));
+        let read_seek_slider = read_player::seek_slider(cx, &mut _subscriptions);
+        let dub = dubbing_library::Library::new(
+            window,
+            cx,
+            &mut _subscriptions,
+            store.as_ref(),
+            &mut message,
+        );
+        let ai = ai_router_view::RouterView::new(
+            window,
+            cx,
+            &mut _subscriptions,
+            store.as_ref(),
+            &mut message,
+        );
+        close_confirmation::register(window, cx);
         Self {
             page: Page::Studio,
             english: prefs.english,
             appearance: prefs.appearance,
+            ai,
+            prefer_gpu: prefs.prefer_gpu,
             text,
             batch_text,
             dialogue_text,
@@ -325,8 +389,9 @@ impl Studio {
             dictionary_editing: None,
             subtitle_progress: None,
             video_export: None,
-            dub_source: None,
+            dub,
             dub_choosing: false,
+            youtube_download: None,
             mp3_exporting: false,
             dialogue_voices: std::collections::HashMap::new(),
             dialogue_picker: None,
@@ -352,11 +417,12 @@ impl Studio {
             voice_filter: voice_catalog::VoiceFilter::All,
             inline_voice_page: None,
             language_picker_open: false,
-            engine_picker_open: false,
             language: prefs.language(),
             speed: prefs.speed(),
             store,
             model_install: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            cuda_install: None,
             model_remove: false,
             worker,
             takes,
@@ -364,8 +430,14 @@ impl Studio {
             deleting: false,
             selected: None,
             playback: None,
+            playback_watch: None,
+            read_seek_slider,
+            read_scrub: None,
+            read_slider_synced: None,
             audition: audition::Audition::default(),
             busy: false,
+            generation: None,
+            generation_timings: generation::Timings::default(),
             message,
             _subscriptions,
         }
@@ -375,11 +447,16 @@ impl Studio {
         if self.english { en } else { vi }
     }
 
+    fn model_roots(&self) -> Option<models::Roots> {
+        self.store
+            .as_ref()
+            .and_then(|store| models::Roots::from_env(store.root().to_owned()).ok())
+    }
+
     fn set_engine(&mut self, engine: Engine, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        self.engine_picker_open = false;
         if self.engine != engine {
             self.audition.stop();
             self.language_picker_open = false;
@@ -399,6 +476,19 @@ impl Studio {
         cx.notify();
     }
 
+    fn set_appearance(&mut self, theme: Appearance, window: &mut Window, cx: &mut Context<Self>) {
+        self.appearance = theme;
+        appearance::apply(theme, window, cx);
+        self.save_preferences();
+        cx.notify();
+    }
+
+    fn set_interface_language(&mut self, english: bool, cx: &mut Context<Self>) {
+        self.english = english;
+        self.save_preferences();
+        cx.notify();
+    }
+
     fn save_preferences(&mut self) {
         let Some(store) = self.store.as_ref() else {
             return;
@@ -406,6 +496,7 @@ impl Studio {
         let prefs = Preferences {
             english: self.english,
             appearance: self.appearance,
+            prefer_gpu: self.prefer_gpu,
             engine: self.engine,
             voice: self.current_voice().to_owned(),
             language: self.language.into(),
@@ -486,29 +577,36 @@ impl Studio {
         .detach();
     }
 
-    fn generate(&mut self, cx: &mut Context<Self>) {
+    fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.text.read(cx).value();
-        self.generate_text(&value, cx);
+        self.generate_text(&value, window, cx);
     }
 
-    fn generate_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn generate_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.trim();
         if self.busy || text.is_empty() || self.store.is_none() {
             return;
         }
         self.audition.stop();
+        let engine = self.engine;
         let request = Request {
-            engine: self.engine,
+            engine,
             voice: self.current_voice().to_owned(),
             language: Some(self.language.into()),
             speed: self.speed as f32 / 100.0,
             text: text.to_owned(),
         };
+        let progress = Arc::new(generation::Progress::new(
+            engine,
+            text.chars().count(),
+            request.speed,
+            self.page == Page::Documents,
+        ));
         let receiver = self
             .worker
             .as_ref()
             .ok_or_else(|| anyhow!("No synthesis worker"))
-            .and_then(|worker| worker.render(request));
+            .and_then(|worker| worker.render_with_progress(request, progress.clone()));
         let receiver = match receiver {
             Ok(receiver) => receiver,
             Err(err) => {
@@ -518,23 +616,94 @@ impl Studio {
             }
         };
         self.busy = true;
+        self.generation = Some(progress.clone());
         self.message = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                if !this
+                    .update(cx, |state, cx| {
+                        let active = state
+                            .generation
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(active, &progress));
+                        if active {
+                            cx.notify();
+                        }
+                        active
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
             let outcome = receiver
                 .await
                 .map_err(|_| anyhow!("The synthesis worker stopped"))
                 .and_then(|result| result);
-            let _ = this.update(cx, |state, cx| {
+            let _ = this.update_in(cx, |state, window, cx| {
                 state.busy = false;
+                let progress = state.generation.take();
                 match outcome {
                     Ok(take) => {
+                        if let Some(progress) = &progress {
+                            state.generation_timings.record(progress);
+                        }
                         state.playback = None;
                         state.selected = Some(take.clone());
                         state.takes.insert(0, take);
-                        state.message = Some(state.tr("Đã lưu bản thu.", "Take saved.").into());
+                        state.message = Some(match progress {
+                            Some(progress) => format!(
+                                "{} {:.1} s.",
+                                state.tr("Đã lưu bản thu sau", "Take saved in"),
+                                progress.started.elapsed().as_secs_f64(),
+                            ),
+                            None => state.tr("Đã lưu bản thu.", "Take saved.").into(),
+                        });
                     }
-                    Err(err) => state.message = Some(format!("{err:#}")),
+                    Err(_)
+                        if progress.as_ref().is_some_and(|p| {
+                            matches!(p.phase(), generation::Phase::Cancelling)
+                        }) =>
+                    {
+                        state.message = Some(
+                            state
+                                .tr("Đã hủy tạo giọng đọc.", "Speech generation cancelled.")
+                                .into(),
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(reason) = err.downcast_ref::<EngineNotReady>() {
+                            let title = format!(
+                                "{} {}",
+                                engine.label(),
+                                state.tr("chưa sẵn sàng", "isn’t ready")
+                            );
+                            let message = match reason {
+                                EngineNotReady::Model => state.tr(
+                                    "Mở Thiết lập để cài đặt hoặc kiểm tra mô hình.",
+                                    "Open Setup to install or check the model.",
+                                ),
+                                EngineNotReady::Runtime => state.tr(
+                                    "Mở Thiết lập để xem thư viện cần cấu hình.",
+                                    "Open Setup to check the required runtime libraries.",
+                                ),
+                            };
+                            window.push_notification(
+                                Notification::warning(message)
+                                    .title(title)
+                                    .id::<EngineNotReady>(),
+                                cx,
+                            );
+                        }
+                        state.message = Some(format!("{err:#}"));
+                    }
                 }
                 cx.notify();
             });
@@ -977,9 +1146,18 @@ impl Studio {
             cx.notify();
             return;
         }
-        if let Some(playback) = self.playback.as_ref().filter(|p| !p.sink.empty()) {
+        if let Some(playback) = self.playback.as_ref().filter(|p| {
+            !p.sink.empty()
+                && !(p.sink.is_paused()
+                    && self.document_run.is_none()
+                    && self.selected.as_ref().is_some_and(|take| {
+                        let duration = read_player::take_duration(take);
+                        !duration.is_zero() && p.sink.get_pos() >= duration
+                    }))
+        }) {
             if playback.sink.is_paused() {
                 playback.sink.play();
+                self.watch_playback(cx);
             } else {
                 playback.sink.pause();
             }
@@ -990,7 +1168,7 @@ impl Studio {
             return;
         };
         self.playback = None;
-        match Playback::open(store.wav(take)) {
+        match Playback::open(store.wav(take), false) {
             Ok(playback) => {
                 self.playback = Some(playback);
                 self.message = None;
@@ -1001,14 +1179,17 @@ impl Studio {
         cx.notify();
     }
 
-    fn watch_playback(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    fn watch_playback(&mut self, cx: &mut Context<Self>) {
+        self.playback_watch = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(400))
+                    .timer(std::time::Duration::from_millis(100))
                     .await;
                 let done = this.update(cx, |state, cx| {
-                    let done = state.playback.as_ref().is_none_or(|p| p.sink.empty());
+                    let done = state
+                        .playback
+                        .as_ref()
+                        .is_none_or(|p| p.sink.empty() || p.sink.is_paused());
                     cx.notify();
                     done
                 });
@@ -1016,12 +1197,17 @@ impl Studio {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     fn export(&mut self, subtitle: bool, cx: &mut Context<Self>) {
-        let (Some(store), Some(take)) = (&self.store, &self.selected) else {
+        if let Some(take) = self.selected.clone() {
+            self.export_take(&take, subtitle, cx);
+        }
+    }
+
+    fn export_take(&mut self, take: &Take, subtitle: bool, cx: &mut Context<Self>) {
+        let Some(store) = &self.store else {
             return;
         };
         let source = if subtitle {
@@ -1101,33 +1287,13 @@ impl Render for Studio {
         let sidebar = cx.theme().muted;
         let rail = viewport.width < px(700.);
         let navigation = self.cit_navigation(rail, cx);
-        let engine_options = self
-            .engine_picker_open
-            .then(|| self.engine_options(cx).into_any_element());
-        let (play_label, detail) = {
-            let p = self.playback.as_ref();
-            let playing = p.is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
-            let label = if self.audition.active() {
-                self.tr("Dừng giọng mẫu", "Stop preview")
-            } else if playing {
-                self.tr("Tạm dừng", "Pause")
-            } else {
-                self.tr("Phát", "Play")
-            };
-            let detail = self
-                .selected
-                .as_ref()
-                .map(|take| format!("{} · {:.1} s", take.engine, take.duration))
-                .unwrap_or_else(|| self.tr("Chưa chọn bản thu", "No take selected").into());
-            (label, self.audition_detail().unwrap_or(detail))
-        };
         let body = match self.page {
             Page::Studio => self
                 .cit_studio(wide, viewport.height, generate_in_panel, cx)
                 .into_any_element(),
             Page::Batch => self.batch_page(wide, cx).into_any_element(),
             Page::Dialogue => self.dialogue_page(wide, cx).into_any_element(),
-            Page::Subtitles => self.subtitle_page(wide, cx).into_any_element(),
+            Page::Subtitles => self.dubbing_library(wide, cx).into_any_element(),
             Page::Documents => self.document_page(wide, cx).into_any_element(),
             Page::Lecture => self.lecture_page(wide, cx).into_any_element(),
             Page::Compose => self.compose_page(wide, cx).into_any_element(),
@@ -1139,112 +1305,52 @@ impl Render for Studio {
         };
         let generate =
             (self.page == Page::Studio && !generate_in_panel).then(|| self.generate_button(cx));
-        let (appearance_icon, appearance_label) = match self.appearance {
-            Appearance::System => (
-                gpui_kit::assets::IconName::Monitor,
-                self.tr("Hệ thống", "System"),
-            ),
-            Appearance::Light => (gpui_kit::assets::IconName::Sun, self.tr("Sáng", "Light")),
-            Appearance::Dark => (gpui_kit::assets::IconName::Moon, self.tr("Tối", "Dark")),
-        };
-        let theme_button = Button::new("toggle-appearance")
-            .outline()
-            .icon(appearance_icon)
-            .label(appearance_label)
-            .tooltip(self.tr(
-                "Đổi giao diện: Hệ thống, Sáng, Tối",
-                "Cycle appearance: System, Light, Dark",
-            ))
-            .on_click(cx.listener(|s, _, window, cx| {
-                s.appearance = s.appearance.next();
-                appearance::apply(s.appearance, window, cx);
-                s.save_preferences();
-                cx.notify();
-            }));
-        let can_play_take = self.selected.is_some() && self.store.is_some();
-        let can_play = (can_play_take || self.audition.active())
-            && !self.document_run.as_ref().is_some_and(|run| run.preparing);
-        let transport_progress = self
-            .selected
-            .as_ref()
-            .filter(|_| !self.audition.active())
-            .map(|take| {
-                let duration = take.duration.max(0.);
-                let elapsed = self.playback.as_ref().map_or(0., |p| {
-                    if p.sink.empty() {
-                        duration
-                    } else {
-                        p.sink.get_pos().as_secs_f64().min(duration)
-                    }
-                });
-                let fraction = if duration > 0. {
-                    (elapsed / duration).clamp(0., 1.) as f32
-                } else {
-                    0.
-                };
+        let header = h_flex()
+            .w_full()
+            .min_w_0()
+            .px_5()
+            .py_3()
+            .justify_between()
+            .when(!cfg!(windows), |row| row.border_b_1().border_color(border))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(div().text_lg().font_semibold().child(APP_NAME))
+                    .when(wide, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(self.tr("GIỌNG ĐỌC NGOẠI TUYẾN", "OFFLINE VOICE STUDIO")),
+                        )
+                    }),
+            )
+            .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        div().h(px(4.)).flex_1().rounded_full().bg(border).child(
-                            div()
-                                .h_full()
-                                .w(relative(fraction))
-                                .rounded_full()
-                                .bg(foreground),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{elapsed:.1} / {duration:.1} s")),
-                    )
-            });
-        let export_subtitle = self.selected.as_ref().filter(|t| t.has_subtitles).map(|_| {
-            Button::new("export-srt")
-                .outline()
-                .label(self.tr("Xuất SRT", "Export SRT"))
-                .on_click(cx.listener(|s, _, _, cx| s.export(true, cx)))
-        });
+                    // Keep the title bar's native drag hitbox behind the app controls.
+                    .when(cfg!(windows), |controls| controls.occlude())
+                    .child(self.jobs_button(cx))
+                    .child(self.engine_control(cx))
+                    .child(self.appearance_control(cx))
+                    .child(self.interface_language_control(cx)),
+            );
+        let header = if cfg!(windows) {
+            gpui_kit::component::TitleBar::new()
+                .h(px(56.))
+                .pl_0()
+                .bg(background)
+                .border_color(border)
+                .child(header)
+                .into_any_element()
+        } else {
+            header.into_any_element()
+        };
         v_flex()
             .size_full()
             .bg(background)
             .text_color(foreground)
-            .child(
-                h_flex()
-                    .px_5()
-                    .py_3()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(div().text_lg().font_semibold().child(APP_NAME))
-                            .when(wide, |row| {
-                                row.child(div().text_xs().text_color(muted).child(
-                                    self.tr("GIỌNG ĐỌC NGOẠI TUYẾN", "OFFLINE VOICE STUDIO"),
-                                ))
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(self.engine_control(cx))
-                            .child(theme_button)
-                            .child(
-                                Button::new("toggle-language")
-                                    .outline()
-                                    .label(if self.english { "VI" } else { "EN" })
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.english = !s.english;
-                                        s.save_preferences();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .children(engine_options)
+            .child(header)
             .child(
                 h_flex()
                     .flex_1()
@@ -1265,56 +1371,30 @@ impl Render for Studio {
                             .child(navigation),
                     )
                     .child(
-                        div()
-                            .id("workspace")
+                        v_flex()
                             .flex_1()
-                            .h_full()
                             .min_w_0()
-                            .overflow_y_scroll()
-                            .p_4()
-                            .child(body),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .px_5()
-                    .py_3()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .flex_wrap()
+                            .h_full()
                             .child(
-                                Button::new("play")
-                                    .outline()
-                                    .label(play_label)
-                                    .disabled(!can_play)
-                                    .on_click(cx.listener(|s, _, _, cx| s.play(cx))),
+                                div()
+                                    .id("workspace")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .p_4()
+                                    .child(body),
                             )
-                            .child(div().flex_1().text_sm().text_color(muted).child(detail))
-                            .child(
-                                Button::new("export")
-                                    .outline()
-                                    .label(self.tr("Xuất WAV", "Export WAV"))
-                                    .disabled(!can_play_take)
-                                    .on_click(cx.listener(|s, _, _, cx| s.export(false, cx))),
-                            )
-                            .child(self.export_mp3_button(cx))
-                            .children(export_subtitle)
-                            .children(generate),
-                    )
-                    .children(transport_progress)
-                    .children(
-                        self.audition_error().map(|message| {
-                            div().text_sm().text_color(muted).child(message.to_owned())
-                        }),
-                    )
-                    .children(
-                        self.message
-                            .clone()
-                            .map(|message| div().text_sm().text_color(muted).child(message)),
+                            .when(self.page == Page::Studio, |pane| {
+                                pane.child(self.read_player(generate, window, cx))
+                            })
+                            .children(self.message.clone().map(|message| {
+                                div()
+                                    .px_4()
+                                    .pb_2()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(message)
+                            })),
                     ),
             )
     }
@@ -1358,8 +1438,15 @@ enum StartupProject {
 }
 
 fn main() -> Result<()> {
-    runtime_privacy::before_runtime()?;
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "--smoke")
+    {
+        attach_parent_console();
+    }
+    runtime_privacy::before_runtime()?;
     let open = match arguments.as_slice() {
         [flag, output] if flag == "--smoke" => return run_smoke(Engine::Kokoro, output.as_ref()),
         [flag, model, output] if flag == "--smoke" => {
@@ -1387,8 +1474,10 @@ fn main() -> Result<()> {
                 window_bounds: Some(WindowBounds::centered(None, size(px(980.), px(760.)), cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(APP_NAME.into()),
+                    appears_transparent: cfg!(windows),
                     ..Default::default()
                 }),
+                app_owns_titlebar_drag: cfg!(windows),
                 window_min_size: Some(size(px(580.), px(420.))),
                 ..Default::default()
             };
@@ -1412,4 +1501,18 @@ fn main() -> Result<()> {
             .expect("Could not open Vie Voices");
         });
     Ok(())
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+
+    // SAFETY: This constant asks Windows to reuse the calling shell's console.
+    // Redirected command output also works when the parent has no console.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }

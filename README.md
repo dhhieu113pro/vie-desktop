@@ -38,7 +38,9 @@ Building requires Rust 1.100 or newer, Git access to the public `dhhieu113pro/vi
 - **macOS:** install Xcode command-line tools, CMake, pkg-config and SoXR (`brew install cmake pkg-config libsoxr`).
 - **Windows:** use a Visual Studio Build Tools MSVC environment. Follow the core desktop setup for the matching Windows target and use its `SOXR_INSTALL_DIR`. The Cargo manifest applies the upstream Vie patch for MSVC SoXR discovery.
 
-Use the pinned [Vie integration guide](https://github.com/dhhieu113pro/vie/blob/bbf703220a45a8e71b1c41dd9d42351371b18640/docs/integrating.md#build-native-runtime-files) to prepare ONNX Runtime and G2P. After runtime setup, **Setup → Download and install** can install official checksummed model/voice packs directly into Vie’s app data folder. Vie also accepts a manual model directory via `VIE_MODELS_DIR`; unset it before launching to use app-managed packs. For manual installation, use the model setup scripts **in that Vie checkout**, not in this desktop repo. For example, on Linux x64:
+On Windows x64, **Setup → Inference device → Download CUDA support** downloads and verifies the optional NVIDIA runtime in the app’s data folder. Switching between **Prefer GPU** and **CPU** applies to the next generation. If the app already loaded the CPU-only runtime before the first CUDA installation, restart once to load the CUDA-capable runtime. Vie uses CPU inference when CUDA cannot initialize. An explicit `ORT_DYLIB_PATH` still selects the runtime for source builds.
+
+Use the pinned [Vie integration guide](https://github.com/dhhieu113pro/vie/blob/bbf703220a45a8e71b1c41dd9d42351371b18640/docs/integrating.md#build-native-runtime-files) to prepare ONNX Runtime and G2P. **Setup → Download and install** installs official checksummed model and voice packs into Vie’s app data folder. If `VIE_MODELS_DIR` contains an engine’s model, Vie uses that copy. Other engines can still use app-managed packs. For manual installation, use the model setup scripts in that Vie checkout. For example, on Linux x64:
 
 ```sh
 # In the pinned Vie core checkout
@@ -63,7 +65,15 @@ For **Compose → Export MP4** or **Lecture → Export lecture MP4**, install FF
 
 Select any completed take and choose **Export MP3** to save a compressed copy using the installed FFmpeg `libmp3lame` encoder. The original WAV and its history entry are unchanged. Choose a new MP3 filename.
 
-For **Subtitles → Video dubbing**, generate a take from SRT/WebVTT (or select an existing subtitle take in History), then choose your source MP4/MOV and a new MP4 filename. Install FFmpeg and ffprobe on PATH. The export replaces the original audio, retains the source picture through the end, and holds the last frame if the narration runs longer. Audio/video and adjusted captions are fully local. Files over 4 GiB or 30 minutes, direct URL imports, transcription, and translation are not supported by this workflow.
+Open **Subtitles and dubbing → Add new** to start a project. Choose a local MP4/MOV, open or paste SRT/WebVTT, review the cues, and choose a voice. Generate the dubbed audio and export a new MP4, or attach an existing subtitle take selected in History. The gallery keeps each project's source, script, voice settings, and exports, with search and filters by status and video length. Install FFmpeg and ffprobe on PATH for MP4 export. Export replaces the original audio, adds selectable captions, and holds the last frame if the narration runs longer. The workflow supports local videos up to 4 GiB and 30 minutes.
+
+For AI subtitle review, translation, or draft generation, add an ezRouter connection in **Setup → AI Router** with a client API key and a model ID configured in ezRouter. The default base URL is `http://127.0.0.1:20229/v1`.
+
+In a dubbing project, under **Subtitle translation**, choose AI Router or Google Translate and a target language supported by the selected voice engine. Google Translate uses a public endpoint without an API key and sends the subtitle text to Google. Translation keeps the original cue timings. Preview the result, then choose **Apply subtitles** to use it for dubbing.
+
+To dub from YouTube, paste a single video URL under **Source video → YouTube** and choose **Import from YouTube**. Vie uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) from PATH to download a finished MP4 at up to 720p, 300 MB and 30 minutes. A supported JavaScript runtime such as Node.js can be needed for YouTube extraction. The thumbnail appears in the dubbing library when YouTube supplies one.
+
+Vie fills empty subtitles with timed YouTube captions when available. Otherwise it automatically transcribes the source audio locally. For local transcription, put FFmpeg and [whisper-cli](https://github.com/ggml-org/whisper.cpp) on PATH and set `VIE_WHISPER_MODEL` to the absolute path of a multilingual model such as `ggml-base.bin` before launching Vie. If transcription cannot run, Vie keeps the imported video and reports the problem. With the dependencies available, you can import the same URL again to transcribe the cached video.
 
 ### macOS media exports
 
