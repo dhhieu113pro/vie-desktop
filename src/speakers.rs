@@ -19,6 +19,7 @@ pub struct Cast {
     pub voices: HashMap<usize, &'static str>,
     pub assignments: HashMap<(u64, u64), usize>,
     pub count: usize,
+    pub requested: Option<u8>,
     pub solo: Option<usize>,
     pub muted: std::collections::HashSet<usize>,
     // Bind rendered cue order to its actual take. Edited source times must
@@ -170,7 +171,7 @@ fn model(root: &Path, progress: &Progress, archive: bool) -> Result<PathBuf> {
     file.persist(&path)?;
     Ok(path)
 }
-pub fn detect(video: &Path, root: &Path, p: &Progress, threshold: f32) -> Result<Cast> {
+pub fn detect(video: &Path, root: &Path, p: &Progress, requested: Option<u8>) -> Result<Cast> {
     let scratch = tempfile::tempdir()?;
     crate::dubbing::validate_speech_source(video, scratch.path(), &p.cancelled)?;
     let segmentation = model(root, p, true)?;
@@ -192,8 +193,8 @@ pub fn detect(video: &Path, root: &Path, p: &Progress, threshold: f32) -> Result
             ..Default::default()
         },
         clustering: FastClusteringConfig {
-            num_clusters: -1,
-            threshold,
+            num_clusters: requested.map_or(-1, i32::from),
+            threshold: 0.65,
             ..Default::default()
         },
         min_duration_on: 0.3,
@@ -214,7 +215,10 @@ pub fn detect(video: &Path, root: &Path, p: &Progress, threshold: f32) -> Result
         })
         .context("Speaker detection failed")?;
     p.check()?;
-    let mut cast = Cast::default();
+    let mut cast = Cast {
+        requested,
+        ..Default::default()
+    };
     let mut ids = HashMap::new();
     for s in result.sort_by_start_time() {
         let next = ids.len();
@@ -271,7 +275,7 @@ mod tests {
         };
         assert_eq!(c.speaker(&cue), Some(0));
         c.assignments.insert((0, 1000), 1);
-        cue.text = "Xin chÃ o".into();
+        cue.text = "Xin chào".into();
         assert_eq!(c.speaker(&cue), Some(1));
         cue.start_ms = 1000;
         cue.end_ms = 2000;
@@ -282,7 +286,14 @@ mod tests {
     fn real_speakers() -> Result<()> {
         let root = PathBuf::from(std::env::var("VIE_WHISPER_TEST_DATA")?);
         let video = PathBuf::from(std::env::var("VIE_WHISPER_TEST_VIDEO")?);
-        let cast = detect(&video, &root, &Progress::default(), 0.65)?;
+        let expected = std::env::var("VIE_TEST_SPEAKERS")
+            .ok()
+            .map(|v| v.parse::<u8>())
+            .transpose()?;
+        let cast = detect(&video, &root, &Progress::default(), expected)?;
+        if let Some(n) = expected {
+            assert_eq!(cast.count, usize::from(n));
+        }
         println!("{} speakers, {} turns", cast.count, cast.turns.len());
         fs::write(root.join("turns.json"), serde_json::to_vec(&cast.turns)?)?;
         Ok(())

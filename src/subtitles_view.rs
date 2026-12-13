@@ -1523,6 +1523,7 @@ impl Studio {
         let (Some(video), Some(store)) = (self.dub_source.clone(), self.store.as_ref()) else {
             return;
         };
+        let requested = self.speakers.requested;
         let root = store.root().to_owned();
         let downloaded = self.dub_downloaded_source.clone();
         let p = Arc::new(speech::Progress::default());
@@ -1537,7 +1538,7 @@ impl Studio {
                 .background_executor()
                 .spawn(async move {
                     let _lease = downloaded;
-                    speakers::detect(&video, &root, &progress, 0.65)
+                    speakers::detect(&video, &root, &progress, requested)
                 })
                 .await;
             let _ = this.update(cx, |state, cx| {
@@ -1565,13 +1566,47 @@ impl Studio {
             || self.dub_transcribe.is_some()
             || self.dub_download.is_some()
             || self.dub_choosing;
-        let mut panel = v_flex().gap_2().child(
-            Button::new("detect-speakers")
-                .primary()
-                .label(self.tr("Phân tích người nói", "Detect speakers"))
-                .disabled(disabled || self.dub_source.is_none())
-                .on_click(cx.listener(|s, _, _, cx| s.detect_speakers(cx))),
-        );
+        let studio = cx.entity().downgrade();
+        let requested = self.speakers.requested;
+        let auto = self.tr("Tự động", "Auto");
+        let count_label = self.tr("Số người nói", "Speaker count");
+        let mut panel = v_flex()
+            .gap_2()
+            .child(
+                Button::new("speaker-count")
+                    .outline()
+                    .dropdown_caret(true)
+                    .disabled(disabled)
+                    .label(format!(
+                        "{count_label} · {}",
+                        requested.map_or_else(|| auto.to_owned(), |n| n.to_string())
+                    ))
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for value in std::iter::once(None).chain((1u8..=16).map(Some)) {
+                            let owner = studio.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(
+                                    value.map_or_else(|| auto.to_owned(), |n| n.to_string()),
+                                )
+                                .checked(value == requested)
+                                .on_click(move |_, _, cx| {
+                                    let _ = owner.update(cx, |s, cx| {
+                                        s.speakers.requested = value;
+                                        cx.notify();
+                                    });
+                                }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(
+                Button::new("detect-speakers")
+                    .primary()
+                    .label(self.tr("Phân tích người nói", "Detect speakers"))
+                    .disabled(disabled || self.dub_source.is_none())
+                    .on_click(cx.listener(|s, _, _, cx| s.detect_speakers(cx))),
+            );
         let cast = &self.speakers;
         if cast.count == 0 {
             return panel.child(div().text_sm().child(self.tr(
@@ -1591,6 +1626,11 @@ impl Studio {
             "",
         );
         let count = cast.count;
+        panel = panel.child(
+            div()
+                .text_sm()
+                .child(format!("{} · {count}", self.tr("Đã phát hiện", "Detected"))),
+        );
         panel = panel.child(
             Button::new("clear-speakers")
                 .ghost()
