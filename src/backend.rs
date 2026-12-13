@@ -595,7 +595,7 @@ impl LoadedEngine {
 // Vie's pinned core creates the shared environment but does not expose a
 // telemetry setting. Opt out before creating any model session. ORT's C API
 // documents this call as disabling platform telemetry on supported builds.
-fn local_runtime() -> Result<OrtEnv> {
+pub(crate) fn local_runtime() -> Result<OrtEnv> {
     use ort::AsPointer as _;
     static LOCAL: std::sync::OnceLock<Result<OrtEnv, String>> = std::sync::OnceLock::new();
     LOCAL

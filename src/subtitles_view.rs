@@ -1056,6 +1056,30 @@ impl Studio {
         }
     }
 
+    fn context_notice(&self, ai: bool) -> &'static str {
+        if !ai {
+            self.tr(
+                "Google Dịch chỉ nhận lời thoại. Chọn AI để dùng ngữ cảnh.",
+                "Google receives cue text only. Choose AI for context.",
+            )
+        } else if self.library.mode == ocr::Mode::Vision {
+            self.tr(
+                "Nhà cung cấp AI nhận lời thoại, chữ OCR và tối đa 2 ảnh mỗi 12 câu.",
+                "Your AI route receives cues, OCR text and up to 2 video frames per 12 cues.",
+            )
+        } else if self.library.mode != ocr::Mode::Whisper && !self.library.evidence.is_empty() {
+            self.tr(
+                "AI nhận lời thoại và chữ OCR theo thời gian. Không gửi ảnh.",
+                "AI receives captions and timed OCR text. No images are sent.",
+            )
+        } else {
+            self.tr(
+                "AI nhận lời thoại. Không gửi ảnh.",
+                "AI receives cue text. No images are sent.",
+            )
+        }
+    }
+
     fn dub_translate_panel(
         &self,
         count: usize,
@@ -1066,39 +1090,72 @@ impl Studio {
         let google = self.tr("Google Dịch (trực tuyến)", "Google Translate (online)");
         let api = self.tr("Nhà cung cấp AI (ezRouter)", "AI provider (ezRouter)");
         let muted = cx.theme().muted_foreground;
-        v_flex().gap_3()
-            .child(div().font_semibold().child(self.tr("Dịch sang tiếng Việt", "Translate to Vietnamese")))
-            .child(Button::new("dub-translator").outline().dropdown_caret(true)
-                .label(if uses_api { api } else { google })
-                .disabled(self.busy)
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (use_api, label) in [(false, google), (true, api)] {
-                        let studio = studio.clone();
-                        menu = menu.item(PopupMenuItem::new(label).checked(uses_api == use_api)
-                            .on_click(move |_, _, cx| {
-                                let _ = studio.update(cx, |state, cx| {
-                                    state.dub_translation_uses_api = use_api;
-                                    cx.notify();
-                                });
-                            }));
-                    }
-                    menu
-                }))
-            .when(uses_api, |panel| panel.child(self.dub_ai_provider("dub-translation-provider", cx)))
-            .child(div().text_sm().text_color(muted).child(self.tr(
-                "Dịch vụ đã chọn nhận lời thoại. Mốc thời gian và lời gốc được giữ lại.",
-                "The selected service receives the cue text. Timing and original text are preserved.",
-            )))
-            .child(Button::new("dub-translate").primary().label(self.tr("Dịch phụ đề", "Translate cues"))
-                .disabled(self.busy || self.dub_download.is_some() || self.dub_transcribe.is_some() || self.subtitle_cue_draft.is_some() || count == 0 || (uses_api && !self.ai_profiles.has_selection()))
-                .on_click(cx.listener(|state, _, window, cx| state.start_dub_ai(false, window, cx))))
-            .when(self.dub_original_transcript.is_some(), |panel| panel.child(
-                Button::new("dub-review-cues").outline().label(self.tr("Xem lại phụ đề đã dịch", "Review translated cues"))
-                    .on_click(cx.listener(|state, _, _, cx| {
-                        state.dub_inspector = DubInspector::Review;
-                        cx.notify();
-                    })),
-            ))
+        v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .font_semibold()
+                    .child(self.tr("Dịch sang tiếng Việt", "Translate to Vietnamese")),
+            )
+            .child(
+                Button::new("dub-translator")
+                    .outline()
+                    .dropdown_caret(true)
+                    .label(if uses_api { api } else { google })
+                    .disabled(self.busy)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (use_api, label) in [(false, google), (true, api)] {
+                            let studio = studio.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(uses_api == use_api)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = studio.update(cx, |state, cx| {
+                                            state.dub_translation_uses_api = use_api;
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .when(uses_api, |panel| {
+                panel.child(self.dub_ai_provider("dub-translation-provider", cx))
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(self.context_notice(uses_api)),
+            )
+            .child(
+                Button::new("dub-translate")
+                    .primary()
+                    .label(self.tr("Dịch phụ đề", "Translate cues"))
+                    .disabled(
+                        self.busy
+                            || self.dub_download.is_some()
+                            || self.dub_transcribe.is_some()
+                            || self.subtitle_cue_draft.is_some()
+                            || count == 0
+                            || (uses_api && !self.ai_profiles.has_selection()),
+                    )
+                    .on_click(
+                        cx.listener(|state, _, window, cx| state.start_dub_ai(false, window, cx)),
+                    ),
+            )
+            .when(self.dub_original_transcript.is_some(), |panel| {
+                panel.child(
+                    Button::new("dub-review-cues")
+                        .outline()
+                        .label(self.tr("Xem lại phụ đề đã dịch", "Review translated cues"))
+                        .on_click(cx.listener(|state, _, _, cx| {
+                            state.dub_inspector = DubInspector::Review;
+                            cx.notify();
+                        })),
+                )
+            })
     }
 
     fn dub_review_panel(
@@ -1134,6 +1191,7 @@ impl Studio {
                 "AI so sánh lời gốc với bản dịch và tự sửa phụ đề tiếng Việt.",
                 "AI compares the original and translated text and applies corrections to the Vietnamese cues.",
             )))
+            .child(div().text_sm().text_color(muted).child(self.context_notice(true)))
             .child(Button::new("dub-ai-review").primary()
                 .label(self.tr("Duyệt bằng AI", "Review with AI"))
                 .disabled(self.busy || self.dub_transcribe.is_some() || editing || count == 0 || !self.ai_profiles.has_selection())
@@ -1247,6 +1305,22 @@ impl Studio {
         } else {
             dub_translation::Provider::Google
         };
+        let evidence = dub_translation::Evidence {
+            lines: if self.library.mode == ocr::Mode::Whisper {
+                vec![]
+            } else {
+                self.library.evidence.clone()
+            },
+            speakers: cues
+                .iter()
+                .map(|c| self.speakers.speaker(c).map(|id| id + 1))
+                .collect(),
+            vision: if self.library.mode == ocr::Mode::Vision {
+                self.dub_source.clone()
+            } else {
+                None
+            },
+        };
         let progress = Arc::new(dialogue::Progress::default());
         self.dub_translation_progress = Some((progress.clone(), cues.len()));
         self.busy = true;
@@ -1256,9 +1330,9 @@ impl Studio {
             let worker_progress = progress.clone();
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { dub_translation::process(cues, provider, work, &worker_progress) },
-                )
+                .spawn(async move {
+                    dub_translation::process(cues, provider, work, evidence, &worker_progress)
+                })
                 .await;
             let _ = this.update_in(cx, |state, window, cx| {
                 state.busy = false;

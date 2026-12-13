@@ -9,6 +9,7 @@ default-run = "vie-desktop"
 [dependencies]
 anyhow = "1"
 axum = "0.7"
+base64 = "0.22"
 csv = "1.4"
 ezrouter = { path = "vendor/ezrouter" }
 regex = "1.12"
@@ -18,7 +19,7 @@ dirs = "6"
 futures-channel = "0.3"
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "57db94a3eaa74709237dfb37c61e764759b1906e" }
 hound = "3.5"
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg","png"] }
 lopdf = { version = "0.47", default-features = false }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 quick-xml = "0.37.5"

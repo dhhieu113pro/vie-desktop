@@ -111,37 +111,50 @@ impl Studio {
     }
 
     pub(super) fn whisper_button(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let has_video = self.dub_source.is_some();
-        let has_cues = !self.subtitle_text.read(cx).value().trim().is_empty();
-        v_flex()
-            .gap_2()
-            .child(
-                Button::new("dub-transcribe")
-                    .outline()
-                    .label(self.tr("Tạo phụ đề (Whisper)", "Transcribe (Whisper)"))
-                    .disabled(
-                        self.busy
-                            || !has_video
-                            || has_cues
-                            || self.store.is_none()
-                            || self.dub_choosing
-                            || self.dub_download.is_some()
-                            || self.dub_transcribe.is_some()
-                            || self.subtitle_cue_draft.is_some(),
-                    )
-                    .on_click(cx.listener(|state, _, window, cx| state.transcribe_dub(window, cx))),
-            )
-            .when(has_video && has_cues, |panel| {
-                panel.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.tr(
-                            "Xóa nội dung phụ đề hiện tại để tạo phụ đề bằng Whisper.",
-                            "Clear the current subtitles to transcribe with Whisper.",
-                        )),
-                )
-            })
+        use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        use ocr::Mode;
+        let existing = !self.subtitle_text.read(cx).value().trim().is_empty();
+        let mode = self.library.mode;
+        let owner = cx.entity().downgrade();
+        let labels = [
+            (Mode::Whisper, self.tr("Chỉ Whisper", "Whisper only")),
+            (Mode::Ocr, self.tr("Chỉ OCR", "OCR only")),
+            (Mode::Combined, "Whisper + OCR"),
+            (Mode::Vision, "Whisper + OCR + Vision AI"),
+        ];
+        let label = labels.iter().find(|(m, _)| *m == mode).unwrap().1;
+        let locked = self.video_locked();
+        let ocr = mode != Mode::Whisper;
+        let count = self.library.evidence.len();
+        let muted = cx.theme().muted_foreground;
+        v_flex().gap_2()
+            .child(div().font_semibold().child(self.tr("Cách tạo phụ đề","Extraction mode")))
+            .child(Button::new("dub-extraction-mode").outline().dropdown_caret(true).label(label)
+                .disabled(locked).dropdown_menu(move |mut menu,_,_|{
+                    for (choice,name) in labels{
+                        let weak=owner.clone();
+                        menu=menu.item(PopupMenuItem::new(name).checked(choice==mode).on_click(move|_,_,cx|{
+                            let _=weak.update(cx,|s,cx|{
+                                s.library.mode=choice;
+                                if choice==Mode::Vision{s.dub_translation_uses_api=true;}
+                                s.save_video(cx);cx.notify();
+                            });
+                        }));
+                    }
+                    menu
+                }))
+            .child(Button::new("dub-transcribe").outline()
+                .label(if existing && ocr{self.tr("Đọc chữ trên video","Scan screen text")}else{self.tr("Tạo phụ đề","Extract captions")})
+                .disabled(locked || self.dub_source.is_none() || (existing && !ocr) || self.store.is_none())
+                .on_click(cx.listener(|state,_,window,cx|state.transcribe_dub(window,cx))))
+            .when(existing && !ocr,|el|el.child(div().text_sm().text_color(muted).child(self.tr("Xóa phụ đề để chạy lại Whisper.","Clear captions to run Whisper again."))))
+            .when(ocr,|el|el.child(div().text_sm().text_color(muted).child(if existing{
+                self.tr("Giữ phụ đề hiện có. Dùng chữ trên video khi dịch và duyệt bằng AI.","Keeps existing captions. AI translation and review can use screen text.")
+            }else if mode==Mode::Ocr{
+                self.tr("Đọc phụ đề ở giữa phía dưới video. Hỗ trợ tiếng Trung và Anh.","Reads bottom-center captions in Chinese and English.")
+            }else{self.tr("Whisper giữ lời thoại. OCR bổ sung ngữ cảnh cho AI.","Whisper supplies dialogue. OCR adds context for AI.")})))
+            .when(ocr && count>0,|el|el.child(div().text_sm().child(format!("{} {count}",self.tr("Dòng OCR đã lưu:","Cached OCR lines:")))))
+            .when(mode==Mode::Vision,|el|el.child(div().text_sm().child(self.tr("Khi dịch hoặc duyệt bằng AI, gửi tối đa 2 ảnh mỗi 12 câu đến nhà cung cấp AI. Chỉ áp dụng trong phiên này.","AI translation and review send up to 2 frames per 12 cues to your AI route. This session only."))))
     }
 
     pub(super) fn whisper_progress(
@@ -153,6 +166,7 @@ impl Studio {
                 self.tr("Đang hủy…", "Cancelling…")
             } else {
                 match progress.phase.load(Ordering::Relaxed) {
+                    speech::OCR => self.tr("Đang đọc chữ trên video…", "Reading screen text…"),
                     speech::TRANSFERRING => self.tr("Đang tải mô hình…", "Downloading model…"),
                     speech::DETECTING if progress.percent() == Some(0) => {
                         self.tr("Đang tìm đoạn có lời thoại…", "Finding speech segments…")
@@ -171,7 +185,7 @@ impl Studio {
                 .filter(|v| *v != 0 || progress.phase.load(Ordering::Relaxed) != speech::DETECTING);
             let label = if matches!(
                 progress.phase.load(Ordering::Relaxed),
-                speech::DETECTING | speech::TRANSCRIBING
+                speech::DETECTING | speech::TRANSCRIBING | speech::OCR
             ) {
                 format!("{} · {}", progress.device(), label)
             } else {
@@ -203,13 +217,10 @@ impl Studio {
     }
 
     fn transcribe_dub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy
-            || self.dub_choosing
-            || self.dub_download.is_some()
-            || self.dub_transcribe.is_some()
-            || self.subtitle_cue_draft.is_some()
-            || !self.subtitle_text.read(cx).value().trim().is_empty()
-        {
+        let mode = self.library.mode;
+        let initial = self.subtitle_text.read(cx).value();
+        let existing = !initial.trim().is_empty();
+        if self.video_locked() || (existing && mode == ocr::Mode::Whisper) {
             return;
         }
         let (Some(video), Some(store)) = (self.dub_source.clone(), self.store.as_ref()) else {
@@ -226,7 +237,7 @@ impl Studio {
             let worker_progress = progress.clone();
             let job = cx
                 .background_executor()
-                .spawn(async move { speech::transcribe(&video, &root, &worker_progress) });
+                .spawn(async move { ocr::run(mode, existing, &video, &root, &worker_progress) });
             let result = job.await;
             let _ = this.update_in(cx, |state, window, cx| {
                 state.dub_transcribe = None;
@@ -238,44 +249,54 @@ impl Studio {
                     );
                 } else {
                     match result {
-                        Ok(transcript)
+                        Ok(output)
                             if state.subtitle_cue_draft.is_none()
-                                && state.subtitle_text.read(cx).value().trim().is_empty() =>
+                                && state.subtitle_text.read(cx).value() == initial =>
                         {
-                            let count = transcript.cues.len();
-                            let text = subtitles::srt(&transcript.cues);
-                            state
-                                .subtitle_text
-                                .update(cx, |input, cx| input.set_value(text, window, cx));
-                            state.subtitle_show_source = false;
-                            state.dub_original_transcript = None;
-                            state.dub_reviewed_text = None;
-                            state.dub_caption_language = Some(transcript.language.clone());
-                            state.save_video(cx);
-                            state.dub_inspector = subtitles_view::DubInspector::Transcript;
-                            if state
-                                .selected
-                                .as_ref()
-                                .is_some_and(|take| take.has_subtitles)
-                            {
-                                state.stop_dub_player(window);
-                                state.playback = None;
-                                state.selected = None;
-                                state.refresh_dub_take();
+                            state.library.evidence = output.evidence;
+                            let count = state.library.evidence.len();
+                            if count > 0 && state.ai_profiles.has_selection() {
+                                state.dub_translation_uses_api = true;
                             }
-                            state.message = Some(format!(
-                                "{} {count} · {} · {}",
-                                state.tr("Số câu do Whisper tạo:", "Whisper cues generated:"),
-                                transcript.language,
-                                progress.device(),
-                            ));
+                            if let Some(transcript) = output.transcript {
+                                let text = subtitles::srt(&transcript.cues);
+                                state
+                                    .subtitle_text
+                                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                                state.subtitle_show_source = false;
+                                state.dub_original_transcript = None;
+                                state.dub_reviewed_text = None;
+                                state.dub_caption_language =
+                                    (transcript.language != "auto").then_some(transcript.language);
+                                state.dub_inspector = subtitles_view::DubInspector::Transcript;
+                                if state
+                                    .selected
+                                    .as_ref()
+                                    .is_some_and(|take| take.has_subtitles)
+                                {
+                                    state.stop_dub_player(window);
+                                    state.playback = None;
+                                    state.selected = None;
+                                    state.refresh_dub_take();
+                                }
+                            }
+                            state.message = Some(output.warning.unwrap_or_else(|| {
+                                if mode == ocr::Mode::Whisper {
+                                    state
+                                        .tr("Đã tạo phụ đề.", "Transcription complete.")
+                                        .to_string()
+                                } else {
+                                    format!("{} {count}", state.tr("Dòng OCR:", "OCR lines:"))
+                                }
+                            }));
+                            state.save_video(cx);
                         }
                         Ok(_) => {
                             state.message = Some(
                                 state
                                     .tr(
-                                        "Phụ đề đã thay đổi trong khi Whisper đang chạy.",
-                                        "The subtitles changed while Whisper was running.",
+                                        "Phụ đề đã thay đổi khi đang xử lý.",
+                                        "Subtitles changed during extraction.",
                                     )
                                     .into(),
                             )

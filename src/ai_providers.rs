@@ -213,10 +213,28 @@ impl Route {
 
 impl ChatRouter {
     pub fn complete(&self, system: &str, content: String) -> Result<String> {
-        self.request(system, content, self.timeout)
+        self.request(system, content.into(), self.timeout)
     }
 
-    fn request(&self, system: &str, content: String, timeout: Duration) -> Result<String> {
+    pub fn with_frames(
+        &self,
+        system: &str,
+        content: String,
+        frames: Vec<(u64, String)>,
+    ) -> Result<String> {
+        let mut parts = vec![json!({"type":"text","text":content})];
+        for (ms, data) in frames {
+            parts.push(json!({"type":"text","text":format!("Frame at {ms} ms")}));
+            parts.push(json!({"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{data}")}}));
+        }
+        self.request(system, parts.into(), self.timeout)
+    }
+    fn request(
+        &self,
+        system: &str,
+        content: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<String> {
         let payload = serde_json::from_value(json!({
             "model": self.model,
             "messages": [
@@ -291,7 +309,8 @@ mod tests {
                                 "error": {"message": "Rejected wrong-key"}
                             })));
                         }
-                        let content = payload["messages"][1]["content"].as_str().unwrap();
+                        let body=&payload["messages"][1]["content"];
+                        let content = body.as_str().or_else(||body[0]["text"].as_str()).unwrap();
                         let answer = if content.contains("available_ms") {
                             "Xin chào!"
                         } else if content == "Connection test from Vie Voices." {
@@ -382,6 +401,7 @@ mod tests {
             vec![source()],
             Provider::Routed(profiles.route()?),
             Work::Translate,
+            Default::default(),
             &Progress::default(),
         )?;
         assert_eq!(translated[0].text, "Tạm biệt");
@@ -396,6 +416,7 @@ mod tests {
                 },
                 source(),
             ]),
+            Default::default(),
             &Progress::default(),
         );
         let mut default = profiles.clone();
@@ -414,6 +435,36 @@ mod tests {
             .route()?
             .open()?
             .complete("Skip a provider whose key is missing.", "Hello".into())?;
+        let evidence = || crate::dub_translation::Evidence {
+            lines: vec![crate::ocr::Line {
+                start_ms: 0,
+                end_ms: 700,
+                text: "沈念".into(),
+                subtitle: false,
+                confidence: 99,
+            }],
+            speakers: vec![Some(2)],
+            vision: None,
+        };
+        let output = process(
+            vec![source()],
+            Provider::Routed(profiles.route()?),
+            Work::Translate,
+            evidence(),
+            &Progress::default(),
+        )?;
+        process(
+            output,
+            Provider::Routed(profiles.route()?),
+            Work::Review(vec![source()]),
+            evidence(),
+            &Progress::default(),
+        )?;
+        profiles.route()?.open()?.with_frames(
+            "Test image transport",
+            "mock".into(),
+            vec![(200, "YWJj".into())],
+        )?;
         let _ = stop.send(());
         server.join().expect("mock provider thread finished")?;
 
@@ -450,6 +501,26 @@ mod tests {
             assert_eq!(headers["authorization"], "Bearer test-secret");
             assert_eq!(payload["model"], "vendor/model");
         }
+        for review in [false, true] {
+            let (_, payload) = received.try_recv()?;
+            let body: Value =
+                serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap())?;
+            let entry = &body["cues"][0];
+            assert_eq!(entry["speaker"], 2);
+            assert_eq!(entry["ocr"][0]["text"], "沈念");
+            assert_eq!(entry["ocr"][0]["subtitle"], false);
+            if review {
+                assert_eq!(entry["cue"]["original"], "Hello");
+                assert_eq!(entry["cue"]["draft"], "Tạm biệt");
+            } else {
+                assert_eq!(entry["cue"], "Hello");
+            }
+        }
+        let (_, payload) = received.try_recv()?;
+        assert_eq!(
+            payload["messages"][1]["content"][2]["image_url"]["url"],
+            "data:image/jpeg;base64,YWJj"
+        );
         assert!(received.try_recv().is_err());
         Ok(())
     }

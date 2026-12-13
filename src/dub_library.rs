@@ -16,6 +16,10 @@ struct Project {
     takes: Vec<String>,
     rendered: bool,
     cast: SavedCast,
+    #[serde(default)]
+    extraction: ocr::Mode,
+    #[serde(default)]
+    ocr_cache: Option<String>,
 }
 
 // Persist voice IDs instead of references to the runtime voice catalog.
@@ -171,6 +175,8 @@ pub(super) struct Library {
     pub takes: Vec<String>,
     pub title: Option<String>,
     pub rendered_text: Option<SharedString>,
+    pub mode: ocr::Mode,
+    pub evidence: Vec<ocr::Line>,
     cards: Vec<Card>,
 }
 
@@ -185,12 +191,16 @@ impl Library {
             title: None,
             takes: vec![],
             rendered_text: None,
+            mode: Default::default(),
+            evidence: vec![],
         }
     }
     pub fn detach(&mut self) {
         self.title = None;
         self.takes.clear();
         self.rendered_text = None;
+        self.mode = Default::default();
+        self.evidence.clear();
     }
 }
 impl Studio {
@@ -230,6 +240,16 @@ impl Studio {
             takes: self.library.takes.clone(),
             rendered: self.has_video_take(cx),
             cast: (&self.speakers).into(),
+            extraction: if self.library.mode == ocr::Mode::Vision {
+                ocr::Mode::Combined
+            } else {
+                self.library.mode
+            },
+            ocr_cache: if self.library.evidence.is_empty() {
+                None
+            } else {
+                ocr::cache_id(source, store.root())
+            },
         };
         if let Err(e) = p.save(store.root()) {
             self.message = Some(format!(
@@ -317,6 +337,15 @@ impl Studio {
                 _ => DubInspector::Video,
             };
             self.library.title = Some(p.title);
+            self.library.mode = match p.extraction {
+                ocr::Mode::Vision => ocr::Mode::Combined,
+                m => m,
+            };
+            if let (Some(store), Some(source), Some(id)) =
+                (&self.store, &self.dub_source, p.ocr_cache)
+            {
+                self.library.evidence = ocr::restore(source, store.root(), &id);
+            }
             self.subtitle_text
                 .update(cx, |input, cx| input.set_value(p.captions, window, cx));
             let text = self.subtitle_text.read(cx).value();

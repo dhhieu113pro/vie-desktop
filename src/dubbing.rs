@@ -516,10 +516,9 @@ pub(crate) fn validate_speech_source(
     video: &Path,
     scratch: &Path,
     cancel: &AtomicBool,
-) -> Result<()> {
+) -> Result<f64> {
     local_input(video, &["mp4", "mov"], MAX_SOURCE_BYTES)?;
-    video_duration(video, scratch, cancel)?;
-    Ok(())
+    video_duration(video, scratch, cancel)
 }
 
 pub fn export(

@@ -21,6 +21,7 @@ pub const MODEL_SHA256: &str = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc
 pub const CONTACTING: u8 = 0;
 pub const TRANSFERRING: u8 = 1;
 pub const EXTRACTING: u8 = 2;
+pub const OCR: u8 = 5;
 pub const DETECTING: u8 = 4;
 pub const TRANSCRIBING: u8 = 3;
 
@@ -87,7 +88,7 @@ impl Progress {
                 (total > 0)
                     .then(|| (self.received.load(Ordering::Relaxed) * 100 / total).min(100) as u8)
             }
-            TRANSCRIBING | DETECTING => Some(self.percent.load(Ordering::Relaxed).min(100)),
+            TRANSCRIBING | DETECTING | OCR => Some(self.percent.load(Ordering::Relaxed).min(100)),
             _ => None,
         }
     }

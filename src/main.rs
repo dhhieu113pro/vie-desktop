@@ -35,6 +35,7 @@ mod lecture_view;
 mod media;
 mod models;
 mod models_view;
+mod ocr;
 mod preferences;
 mod runtime_privacy;
 mod speakers;
