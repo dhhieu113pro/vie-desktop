@@ -34,6 +34,7 @@ mod models;
 mod models_view;
 mod preferences;
 mod runtime_privacy;
+mod speech;
 mod studio;
 mod studio_layout;
 mod subtitles;
@@ -149,6 +150,7 @@ struct Studio {
     dub_timeline_list: bool,
     dub_timeline_fit: bool,
     dub_filmstrip_scroll: ScrollHandle,
+    dub_playhead_drag: Option<subtitles_view::PlayheadDrag>,
     dub_cue_list_scroll: ScrollHandle,
     document: Option<documents::Imported>,
     document_page: usize,
@@ -387,6 +389,7 @@ impl Studio {
             dub_timeline_list: false,
             dub_timeline_fit: false,
             dub_filmstrip_scroll: ScrollHandle::new(),
+            dub_playhead_drag: None,
             dub_cue_list_scroll: ScrollHandle::new(),
             document: None,
             document_page: 0,
