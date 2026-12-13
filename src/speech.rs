@@ -26,6 +26,8 @@ pub const TRANSCRIBING: u8 = 3;
 
 #[derive(Default)]
 pub struct Progress {
+    cuda: bool,
+    fallback: std::sync::OnceLock<String>,
     pub cancelled: AtomicBool,
     pub received: AtomicU64,
     pub total: AtomicU64,
@@ -34,6 +36,42 @@ pub struct Progress {
 }
 
 impl Progress {
+    pub fn new(cuda: bool) -> Self {
+        Self {
+            cuda,
+            ..Self::default()
+        }
+    }
+    pub fn device(&self) -> &'static str {
+        if self.fallback().is_some() {
+            "CPU (CUDA unavailable)"
+        } else if self.cuda {
+            "CUDA"
+        } else {
+            "CPU"
+        }
+    }
+    pub fn fallback(&self) -> Option<&str> {
+        self.fallback.get().map(String::as_str)
+    }
+    pub fn try_cuda<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        self.check()?;
+        if !self.cuda {
+            return Ok(None);
+        }
+        match run() {
+            Ok(value) => Ok(Some(value)),
+            Err(err) => {
+                self.check()?;
+                self.percent.store(0, Ordering::Relaxed);
+                let _ = self
+                    .fallback
+                    .set(format!("{err:#}").chars().take(320).collect());
+                Ok(None)
+            }
+        }
+    }
+
     pub fn check(&self) -> Result<()> {
         ensure!(
             !self.cancelled.load(Ordering::Relaxed),
@@ -245,6 +283,12 @@ pub fn transcribe(video: &Path, root: &Path, progress: &Progress) -> Result<Tran
     let model = ensure_model(root, progress)?;
     progress.check()?;
     let samples = extract_audio(video, scratch.path(), progress)?;
+    progress.phase.store(TRANSCRIBING, Ordering::Relaxed);
+    if let Some(transcript) =
+        progress.try_cuda(|| crate::gpu_speech::whisper(scratch.path(), &model, progress))?
+    {
+        return Ok(transcript);
+    }
     let mut config = WhisperContextParameters::default();
     config.use_gpu(false);
     let context =
@@ -430,8 +474,9 @@ mod tests {
         let root = PathBuf::from(
             std::env::var_os("VIE_WHISPER_TEST_DATA").context("Set VIE_WHISPER_TEST_DATA")?,
         );
-        let progress = Progress::default();
+        let progress = Progress::new(std::env::var_os("VIE_TEST_CUDA").is_some());
         let transcript = transcribe(&path, &root, &progress)?;
+        assert!(progress.fallback().is_none(), "{:?}", progress.fallback());
         assert!(!transcript.language.is_empty());
         assert!(!transcript.cues.is_empty());
         assert_eq!(

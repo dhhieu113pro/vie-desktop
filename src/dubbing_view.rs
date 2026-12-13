@@ -115,6 +115,7 @@ impl Studio {
                     .label(self.tr("Tạo phụ đề (Whisper)", "Transcribe (Whisper)"))
                     .disabled(
                         self.busy
+                            || self.cuda_checking
                             || !has_video
                             || has_cues
                             || self.store.is_none()
@@ -148,6 +149,9 @@ impl Studio {
             } else {
                 match progress.phase.load(Ordering::Relaxed) {
                     speech::TRANSFERRING => self.tr("Đang tải mô hình…", "Downloading model…"),
+                    speech::DETECTING if progress.percent() == Some(0) => {
+                        self.tr("Đang tìm đoạn có lời thoại…", "Finding speech segments…")
+                    }
                     speech::DETECTING => self.tr("Phân tích giọng…", "Detecting speakers…"),
                     speech::EXTRACTING => self.tr("Đang chuẩn bị âm thanh…", "Preparing audio…"),
                     speech::TRANSCRIBING => self.tr("Đang tạo phụ đề…", "Transcribing…"),
@@ -157,7 +161,17 @@ impl Studio {
                     ),
                 }
             };
-            let percent = progress.percent();
+            let percent = progress
+                .percent()
+                .filter(|v| *v != 0 || progress.phase.load(Ordering::Relaxed) != speech::DETECTING);
+            let label = if matches!(
+                progress.phase.load(Ordering::Relaxed),
+                speech::DETECTING | speech::TRANSCRIBING
+            ) {
+                format!("{} · {}", progress.device(), label)
+            } else {
+                label.to_owned()
+            };
             v_flex()
                 .gap_2()
                 .child(div().text_sm().child(
@@ -198,7 +212,9 @@ impl Studio {
         };
         let root = store.root().to_owned();
         let downloaded = self.dub_downloaded_source.clone();
-        let progress = Arc::new(speech::Progress::default());
+        let progress = Arc::new(speech::Progress::new(
+            self.cuda_enabled && !self.whisper_cpu,
+        ));
         self.dub_transcribe = Some(progress.clone());
         self.message = None;
         cx.notify();
@@ -245,9 +261,10 @@ impl Studio {
                                 state.refresh_dub_take();
                             }
                             state.message = Some(format!(
-                                "{} {count} · {}",
+                                "{} {count} · {} · {}",
                                 state.tr("Số câu do Whisper tạo:", "Whisper cues generated:"),
                                 transcript.language,
+                                progress.device(),
                             ));
                         }
                         Ok(_) => {

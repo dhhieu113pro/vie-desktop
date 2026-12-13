@@ -141,10 +141,17 @@ impl Studio {
         let open_state = studio.clone();
         let selected = self.engine;
         let manage = self.tr("Quản lý bộ máy", "Manage engines");
+        let device = if self.cuda_checking {
+            "…"
+        } else if self.cuda_enabled {
+            "CUDA"
+        } else {
+            "CPU"
+        };
         Button::new("toggle-engine")
             .outline()
             .icon(IconName::Layers)
-            .label(self.engine.label())
+            .label(format!("{} · {device}", self.engine.label()))
             .dropdown_caret(true)
             .aria_expanded(self.engine_picker_open)
             .accessibility_label(format!(

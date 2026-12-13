@@ -18,6 +18,7 @@ mod compose_view;
 mod custom_voices;
 mod dialogue;
 mod dialogue_view;
+mod diarize;
 mod dictionary;
 mod dictionary_view;
 mod documents;
@@ -26,6 +27,7 @@ mod dub_player;
 mod dub_translation;
 mod dubbing;
 mod dubbing_view;
+mod gpu_speech;
 mod history_view;
 mod lecture;
 mod lecture_view;
@@ -132,6 +134,8 @@ struct Studio {
     english: bool,
     appearance: Appearance,
     cuda_enabled: bool,
+    whisper_cpu: bool,
+    speakers_cpu: bool,
     cuda_checking: bool,
     cuda_error: Option<String>,
     text: Entity<TextareaState>,
@@ -373,6 +377,8 @@ impl Studio {
             english: prefs.english,
             appearance: prefs.appearance,
             cuda_enabled: false,
+            whisper_cpu: prefs.whisper_cpu,
+            speakers_cpu: prefs.speakers_cpu,
             cuda_checking: false,
             cuda_error: None,
             text,
@@ -512,6 +518,8 @@ impl Studio {
             language: self.language.into(),
             speed: self.speed,
             cuda: self.cuda_enabled,
+            whisper_cpu: self.whisper_cpu,
+            speakers_cpu: self.speakers_cpu,
         };
         if let Err(error) = prefs.write(store.root()) {
             self.message = Some(format!("{error:#}"));
@@ -1465,7 +1473,10 @@ fn main() -> Result<()> {
     runtime_privacy::before_runtime()?;
     let open = match arguments.as_slice() {
         [flag, output] if flag == "--smoke" => return run_smoke(Engine::Kokoro, output.as_ref()),
-        [flag, model, output] if flag == "--smoke" => {
+        [flag, model, output] if flag == "--smoke" || flag == "--smoke-cuda" => {
+            if flag == "--smoke-cuda" {
+                backend::select_cuda(true)?;
+            }
             let engine = Engine::ALL
                 .into_iter()
                 .find(|engine| model == engine.model_id())
@@ -1478,7 +1489,7 @@ fn main() -> Result<()> {
         )),
         [] => None,
         _ => anyhow::bail!(
-            "Usage: vie-desktop [--open DOCUMENT | --open-compose PROJECT.json | --smoke [MODEL] OUTPUT.wav]"
+            "Usage: vie-desktop [--open DOCUMENT | --open-compose PROJECT.json | --smoke [MODEL] OUTPUT.wav | --smoke-cuda MODEL OUTPUT.wav]"
         ),
     };
     gpui_kit::application()

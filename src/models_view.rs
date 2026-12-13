@@ -2,22 +2,76 @@ use super::*;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
 impl Studio {
+    fn analysis_device(
+        &self,
+        whisper: bool,
+        available: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let studio = cx.entity().downgrade();
+        let cpu = if whisper {
+            self.whisper_cpu
+        } else {
+            self.speakers_cpu
+        };
+        let title = if whisper {
+            "Whisper"
+        } else {
+            self.tr("Người nói", "Speakers")
+        };
+        let device = if !available {
+            self.tr("CPU (thiếu bộ CUDA)", "CPU (CUDA worker missing)")
+        } else if cpu {
+            "CPU"
+        } else {
+            "CUDA"
+        };
+        Button::new(if whisper {
+            "whisper-device"
+        } else {
+            "speakers-device"
+        })
+        .outline()
+        .dropdown_caret(true)
+        .label(format!("{title} · {device}"))
+        .disabled(!available || self.busy || self.cuda_checking || self.dub_transcribe.is_some())
+        .dropdown_menu(move |mut menu, _, _| {
+            for (use_cpu, name) in [(false, "CUDA"), (true, "CPU")] {
+                let owner = studio.clone();
+                menu = menu.item(PopupMenuItem::new(name).checked(use_cpu == cpu).on_click(
+                    move |_, _, cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            if whisper {
+                                s.whisper_cpu = use_cpu
+                            } else {
+                                s.speakers_cpu = use_cpu
+                            }
+                            s.save_preferences();
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            menu
+        })
+    }
+
     fn compute_device_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let studio = cx.entity().downgrade();
         let enabled = self.cuda_enabled;
         let muted = cx.theme().muted_foreground;
-        let label = self.tr("Thiết bị tổng hợp", "Speech device");
+        let label = self.tr("Thiết bị xử lý giọng nói", "Speech device");
         let status = if self.cuda_checking {
             self.tr("Đang kiểm tra thiết bị…", "Checking device…")
         } else if enabled {
             self.tr(
-                "Các lượt tạo giọng mới dùng CUDA.",
-                "New speech jobs use CUDA.",
+                "Tổng hợp giọng dùng CUDA. Chọn thiết bị cho từng tác vụ bên dưới. Nếu CUDA lỗi, tác vụ sẽ thử lại bằng CPU.",
+                "Synthesis uses CUDA. Choose a device for each task below. If CUDA fails, that task retries on CPU.",
             )
         } else {
             self.tr(
-                "Các lượt tạo giọng mới dùng CPU.",
-                "New speech jobs use the CPU.",
+                "Tổng hợp giọng, Whisper và phân tích người nói dùng CPU.",
+                "Synthesis, Whisper and speaker detection use the CPU.",
             )
         };
         v_flex()
@@ -33,7 +87,12 @@ impl Studio {
                         if enabled { "CUDA" } else { "CPU" }
                     ))
                     .dropdown_caret(true)
-                    .disabled(self.busy || self.cuda_checking || self.worker.is_none())
+                    .disabled(
+                        self.busy
+                            || self.dub_transcribe.is_some()
+                            || self.cuda_checking
+                            || self.worker.is_none(),
+                    )
                     .dropdown_menu(move |mut menu, _, _| {
                         for (cuda, label) in [(false, "CPU"), (true, "CUDA (NVIDIA GPU)")] {
                             let studio = studio.clone();
@@ -51,6 +110,11 @@ impl Studio {
                     }),
             )
             .child(div().text_sm().text_color(muted).child(status))
+            .when(enabled, |view| {
+                let (whisper, speakers) = gpu_speech::installed();
+                view.child(self.analysis_device(true, whisper, cx))
+                    .child(self.analysis_device(false, speakers, cx))
+            })
             .children(self.cuda_error.as_ref().map(|error| {
                 div()
                     .text_sm()

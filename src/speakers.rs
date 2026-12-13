@@ -5,7 +5,6 @@ use crate::{
     voice_catalog,
 };
 use anyhow::{Context, Result, ensure};
-use sherpa_onnx::*;
 use std::{
     collections::HashMap,
     fs,
@@ -185,59 +184,38 @@ pub fn detect(video: &Path, root: &Path, p: &Progress, requested: Option<u8>) ->
     let embedding = model(root, p, false)?;
     let samples = speech::extract_audio(video, scratch.path(), p)?;
     p.phase.store(speech::DETECTING, Ordering::Relaxed);
-    let config = OfflineSpeakerDiarizationConfig {
-        segmentation: OfflineSpeakerSegmentationModelConfig {
-            pyannote: OfflineSpeakerSegmentationPyannoteModelConfig {
-                model: Some(segmentation.to_string_lossy().into_owned()),
-                window_shift_ratio: 0.1,
+    let turns = p.try_cuda(|| {
+        crate::gpu_speech::speakers(scratch.path(), &segmentation, &embedding, requested, p)
+    })?;
+    let turns = match turns {
+        Some(turns) => turns,
+        None => crate::diarize::run(
+            &segmentation,
+            &embedding,
+            &samples,
+            requested,
+            "cpu",
+            |n, total| {
+                p.percent.store(
+                    ((n as i64 * 100) / total.max(1) as i64).clamp(0, 99) as u8,
+                    Ordering::Relaxed,
+                );
             },
-            num_threads: 4,
-            ..Default::default()
-        },
-        embedding: SpeakerEmbeddingExtractorConfig {
-            model: Some(embedding.to_string_lossy().into_owned()),
-            num_threads: 4,
-            ..Default::default()
-        },
-        clustering: FastClusteringConfig {
-            num_clusters: requested.map_or(-1, i32::from),
-            threshold: 0.65,
-            ..Default::default()
-        },
-        min_duration_on: 0.3,
-        min_duration_off: 0.25,
+        )?,
     };
-    let detector =
-        OfflineSpeakerDiarization::create(&config).context("Cannot load speaker models")?;
-    ensure!(
-        detector.sample_rate() == 16000,
-        "Unexpected speaker sample rate"
-    );
-    let result = detector
-        .process_with_callback(&samples, |n, total| {
-            p.percent.store(
-                ((n as i64 * 100) / total.max(1) as i64).clamp(0, 99) as u8,
-                Ordering::Relaxed,
-            );
-        })
-        .context("Speaker detection failed")?;
     p.check()?;
+    let count = turns
+        .iter()
+        .map(|t| t.2)
+        .max()
+        .context("No speakers detected")?
+        + 1;
     let mut cast = Cast {
+        turns,
+        count,
         requested,
         ..Default::default()
     };
-    let mut ids = HashMap::new();
-    for s in result.sort_by_start_time() {
-        let next = ids.len();
-        let id = *ids.entry(s.speaker).or_insert(next);
-        cast.turns.push((
-            (s.start * 1000.).round() as u64,
-            (s.end * 1000.).round() as u64,
-            id,
-        ));
-    }
-    cast.count = ids.len();
-    ensure!(cast.count > 0, "No speakers detected");
     cast.suggestions = crate::voice_match::suggest(&samples, &cast.turns, cast.count);
     p.check()?;
     Ok(cast)
@@ -381,7 +359,9 @@ mod tests {
             .ok()
             .map(|v| v.parse::<u8>())
             .transpose()?;
-        let cast = detect(&video, &root, &Progress::default(), expected)?;
+        let progress = Progress::new(std::env::var_os("VIE_TEST_CUDA").is_some());
+        let cast = detect(&video, &root, &progress, expected)?;
+        assert!(progress.fallback().is_none(), "{:?}", progress.fallback());
         if let Some(n) = expected {
             assert_eq!(cast.count, usize::from(n));
         }

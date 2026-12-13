@@ -25,6 +25,8 @@ pub struct Preferences {
     pub language: String,
     pub speed: i32,
     pub cuda: bool,
+    pub whisper_cpu: bool,
+    pub speakers_cpu: bool,
 }
 
 impl Default for Preferences {
@@ -38,6 +40,8 @@ impl Default for Preferences {
             language: engine.default_language().into(),
             speed: 100,
             cuda: false,
+            whisper_cpu: false,
+            speakers_cpu: false,
         }
     }
 }
@@ -109,6 +113,8 @@ mod tests {
             language: "en".into(),
             speed: 525,
             cuda: true,
+            whisper_cpu: false,
+            speakers_cpu: true,
             engine: Engine::Turbo,
         };
         prefs.write(temp.path()).unwrap();
@@ -120,6 +126,8 @@ mod tests {
         assert_eq!(read.language(), read.engine.default_language());
         assert_eq!(read.speed(), 100);
         assert!(read.cuda);
+        assert!(!read.whisper_cpu);
+        assert!(read.speakers_cpu);
         std::fs::write(temp.path().join("preferences.json"), b"broken").unwrap();
         assert!(!Preferences::read(temp.path()).english);
     }

@@ -1,6 +1,6 @@
 # Local speaker detection
 
-In Dubbing, import a video and open Speakers. Choose the number of distinct voices, including any narrator, or leave Speaker count on Auto for an estimate. Click Detect speakers to apply the setting. A fixed count can reduce false splits, but check the original clips for incorrect grouping. The first run downloads about 47 MB from the Sherpa-ONNX GitHub releases. Vie verifies both models with SHA-256 and caches them under Models/speakers in the application data directory. Audio is processed locally on the CPU. No Python installation is needed.
+In Dubbing, import a video and open Speakers. Choose the number of distinct voices, including any narrator, or leave Speaker count on Auto for an estimate. Click Detect speakers to apply the setting. A fixed count can reduce false splits, but check the original clips for incorrect grouping. The first run downloads about 47 MB from the Sherpa-ONNX GitHub releases. Vie verifies both models with SHA-256 and caches them under Models/speakers in the application data directory. Audio is processed locally on the CPU or with [CUDA](speech-cuda.md). No Python installation is needed.
 
 Groups are numbered in order of first appearance and displayed by total speaking time. Use Original to hear a sample. Solo and Mute filter playback by time, including any music or simultaneous voices in those intervals. They do not change the exported audio. These groups are estimates and do not identify names or gender.
 

@@ -84,16 +84,38 @@ pub(crate) fn run(
 }
 
 pub(crate) fn run_with_poll(
+    command: Command,
+    name: &str,
+    dir: &Path,
+    stdout: Stdio,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    poll: impl FnMut(),
+) -> Result<()> {
+    run_logged(
+        command,
+        name,
+        dir,
+        stdout,
+        cancel,
+        timeout,
+        tempfile::tempfile_in(dir)?,
+        poll,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_logged(
     mut command: Command,
     name: &str,
     dir: &Path,
     stdout: Stdio,
     cancel: &AtomicBool,
     timeout: Duration,
+    mut log: File,
     mut poll: impl FnMut(),
 ) -> Result<()> {
     check(cancel)?;
-    let mut log = tempfile::tempfile_in(dir)?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
