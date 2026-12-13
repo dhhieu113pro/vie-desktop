@@ -69,7 +69,12 @@ impl Studio {
                     .child(
                         Button::new("dub-inspector-import-video")
                             .outline()
-                            .disabled(self.busy || self.dub_choosing || self.dub_download.is_some())
+                            .disabled(
+                                self.busy
+                                    || self.dub_choosing
+                                    || self.dub_download.is_some()
+                                    || self.dub_transcribe.is_some(),
+                            )
                             .label(self.tr("Nhập video nguồn…", "Import source video…"))
                             .on_click(
                                 cx.listener(|s, _, window, cx| s.open_dub_import(window, cx)),
@@ -83,6 +88,7 @@ impl Studio {
                                 self.busy
                                     || self.dub_choosing
                                     || self.dub_download.is_some()
+                                    || self.dub_transcribe.is_some()
                                     || self.dub_source.is_none(),
                             )
                             .on_click(cx.listener(|s, _, window, cx| {
@@ -94,10 +100,202 @@ impl Studio {
                             })),
                     ),
             )
+            .child(self.whisper_button(cx))
+    }
+
+    pub(super) fn whisper_button(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let has_video = self.dub_source.is_some();
+        let has_cues = !self.subtitle_text.read(cx).value().trim().is_empty();
+        v_flex()
+            .gap_2()
+            .child(
+                Button::new("dub-transcribe")
+                    .outline()
+                    .label(self.tr("Tạo phụ đề (Whisper)", "Transcribe (Whisper)"))
+                    .disabled(
+                        self.busy
+                            || !has_video
+                            || has_cues
+                            || self.store.is_none()
+                            || self.dub_choosing
+                            || self.dub_download.is_some()
+                            || self.dub_transcribe.is_some()
+                            || self.subtitle_cue_draft.is_some(),
+                    )
+                    .on_click(cx.listener(|state, _, window, cx| state.transcribe_dub(window, cx))),
+            )
+            .when(has_video && has_cues, |panel| {
+                panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.tr(
+                            "Xóa nội dung phụ đề hiện tại để tạo phụ đề bằng Whisper.",
+                            "Clear the current subtitles to transcribe with Whisper.",
+                        )),
+                )
+            })
+    }
+
+    pub(super) fn whisper_progress(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        self.dub_transcribe.as_ref().map(|progress| {
+            let label = if progress.cancelled.load(Ordering::Relaxed) {
+                self.tr("Đang hủy…", "Cancelling…")
+            } else {
+                match progress.phase.load(Ordering::Relaxed) {
+                    speech::TRANSFERRING => {
+                        self.tr("Đang tải mô hình Whisper…", "Downloading Whisper model…")
+                    }
+                    speech::EXTRACTING => self.tr("Đang chuẩn bị âm thanh…", "Preparing audio…"),
+                    speech::TRANSCRIBING => self.tr("Đang tạo phụ đề…", "Transcribing…"),
+                    _ => self.tr(
+                        "Đang kiểm tra video và mô hình…",
+                        "Checking the video and model…",
+                    ),
+                }
+            };
+            let percent = progress.percent();
+            v_flex()
+                .gap_2()
+                .child(div().text_sm().child(
+                    percent.map_or_else(|| label.to_owned(), |value| format!("{label} {value}%")),
+                ))
+                .children(percent.map(|value| {
+                    Progress::new("whisper-progress")
+                        .value(f32::from(value))
+                        .accessibility_label(self.tr("Tiến độ Whisper", "Whisper progress"))
+                }))
+                .child(
+                    Button::new("whisper-cancel")
+                        .outline()
+                        .label(self.tr("Hủy tạo phụ đề", "Cancel transcription"))
+                        .disabled(progress.cancelled.load(Ordering::Relaxed))
+                        .on_click(cx.listener(|state, _, _, cx| {
+                            if let Some(progress) = &state.dub_transcribe {
+                                progress.cancelled.store(true, Ordering::Relaxed);
+                                cx.notify();
+                            }
+                        })),
+                )
+        })
+    }
+
+    fn transcribe_dub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+            || self.subtitle_cue_draft.is_some()
+            || !self.subtitle_text.read(cx).value().trim().is_empty()
+        {
+            return;
+        }
+        let (Some(video), Some(store)) = (self.dub_source.clone(), self.store.as_ref()) else {
+            return;
+        };
+        let root = store.root().to_owned();
+        let downloaded = self.dub_downloaded_source.clone();
+        let progress = Arc::new(speech::Progress::default());
+        self.dub_transcribe = Some(progress.clone());
+        self.message = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let worker_progress = progress.clone();
+            let job = cx.background_executor().spawn(async move {
+                let _downloaded = downloaded;
+                speech::transcribe(&video, &root, &worker_progress)
+            });
+            let result = job.await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                state.dub_transcribe = None;
+                if progress.cancelled.load(Ordering::Relaxed) {
+                    state.message = Some(
+                        state
+                            .tr("Đã hủy tạo phụ đề.", "Transcription cancelled.")
+                            .into(),
+                    );
+                } else {
+                    match result {
+                        Ok(transcript)
+                            if state.subtitle_cue_draft.is_none()
+                                && state.subtitle_text.read(cx).value().trim().is_empty() =>
+                        {
+                            let count = transcript.cues.len();
+                            let text = subtitles::srt(&transcript.cues);
+                            state
+                                .subtitle_text
+                                .update(cx, |input, cx| input.set_value(text, window, cx));
+                            state.subtitle_show_source = false;
+                            state.dub_original_transcript = None;
+                            state.dub_reviewed_text = None;
+                            state.dub_caption_language = Some(transcript.language.clone());
+                            state.dub_inspector = subtitles_view::DubInspector::Transcript;
+                            if state
+                                .selected
+                                .as_ref()
+                                .is_some_and(|take| take.has_subtitles)
+                            {
+                                state.stop_dub_player(window);
+                                state.playback = None;
+                                state.selected = None;
+                                state.refresh_dub_take();
+                            }
+                            state.message = Some(format!(
+                                "{} {count} · {}",
+                                state.tr("Số câu do Whisper tạo:", "Whisper cues generated:"),
+                                transcript.language,
+                            ));
+                        }
+                        Ok(_) => {
+                            state.message = Some(
+                                state
+                                    .tr(
+                                        "Phụ đề đã thay đổi trong khi Whisper đang chạy.",
+                                        "The subtitles changed while Whisper was running.",
+                                    )
+                                    .into(),
+                            )
+                        }
+                        Err(error) => state.message = Some(format!("{error:#}")),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                if !this
+                    .update(cx, |state, cx| {
+                        if state.dub_transcribe.is_none() {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(super) fn open_dub_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.dub_choosing || self.dub_download.is_some() {
+        if self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+        {
             return;
         }
         self.message = None;
@@ -107,7 +305,9 @@ impl Studio {
                 return dialog;
             };
             studio.update(cx, |state, cx| {
-                let pending = state.dub_choosing || state.dub_download.is_some();
+                let pending = state.dub_choosing
+                    || state.dub_download.is_some()
+                    || state.dub_transcribe.is_some();
                 dialog
                     .title(state.tr("Nhập video", "Import video"))
                     .width(px(480.))
@@ -120,7 +320,10 @@ impl Studio {
     }
 
     fn dub_import_form(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let pending = self.busy || self.dub_choosing || self.dub_download.is_some();
+        let pending = self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some();
         let border = cx.theme().border;
         let muted = cx.theme().muted;
         v_flex()
@@ -137,7 +340,10 @@ impl Studio {
                     .when(!pending, |zone| {
                         zone.drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(muted))
                             .on_drop(cx.listener(|state, paths: &ExternalPaths, window, cx| {
-                                if state.busy || state.dub_choosing || state.dub_download.is_some()
+                                if state.busy
+                                    || state.dub_choosing
+                                    || state.dub_download.is_some()
+                                    || state.dub_transcribe.is_some()
                                 {
                                     return;
                                 }
@@ -178,10 +384,12 @@ impl Studio {
                     .font_semibold()
                     .child(self.tr("Liên kết YouTube hoặc Douyin", "YouTube or Douyin link")),
             )
-            .child(
-                Input::new(&self.dub_link)
-                    .disabled(self.busy || self.dub_choosing || self.dub_download.is_some()),
-            )
+            .child(Input::new(&self.dub_link).disabled(
+                self.busy
+                    || self.dub_choosing
+                    || self.dub_download.is_some()
+                    || self.dub_transcribe.is_some(),
+            ))
             .child(
                 Button::new("dub-cookies")
                     .ghost()
@@ -193,7 +401,12 @@ impl Studio {
                             "Douyin cookies file (optional)…",
                         )
                     })
-                    .disabled(self.busy || self.dub_choosing || self.dub_download.is_some())
+                    .disabled(
+                        self.busy
+                            || self.dub_choosing
+                            || self.dub_download.is_some()
+                            || self.dub_transcribe.is_some(),
+                    )
                     .on_click(cx.listener(|state, _, window, cx| {
                         if state.dub_douyin_cookies.take().is_some() {
                             window.refresh();
@@ -210,12 +423,19 @@ impl Studio {
                     .child(
                         Button::new("dub-download-link")
                             .primary()
-                            .label(if self.dub_download.is_some() {
-                                self.tr("Đang tải video…", "Downloading video…")
-                            } else {
-                                self.tr("Tải YouTube / Douyin", "Download YouTube / Douyin")
-                            })
-                            .disabled(self.busy || self.dub_choosing || self.dub_download.is_some())
+                            .label(
+                                if self.dub_download.is_some() || self.dub_transcribe.is_some() {
+                                    self.tr("Đang tải video…", "Downloading video…")
+                                } else {
+                                    self.tr("Tải YouTube / Douyin", "Download YouTube / Douyin")
+                                },
+                            )
+                            .disabled(
+                                self.busy
+                                    || self.dub_choosing
+                                    || self.dub_download.is_some()
+                                    || self.dub_transcribe.is_some(),
+                            )
                             .on_click(cx.listener(|state, _, window, cx| {
                                 state.download_dub_source(window, cx)
                             })),
@@ -275,7 +495,11 @@ impl Studio {
     }
 
     fn download_dub_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.dub_choosing || self.dub_download.is_some() {
+        if self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+        {
             return;
         }
         let url = match dubbing::video_link(&self.dub_link.read(cx).value()) {
@@ -434,7 +658,11 @@ impl Studio {
     }
 
     fn choose_dub_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.dub_choosing || self.dub_download.is_some() {
+        if self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+        {
             return;
         }
         let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -568,7 +796,7 @@ impl Studio {
                     .label(if self.video_export.is_some() { self.tr("Đang xuất video…", "Exporting video…") }
                         else if self.dub_source.is_some() { self.tr("Xuất MP4…", "Export MP4…") }
                         else { self.tr("Chọn video và xuất MP4…", "Choose video and export MP4…") })
-                    .disabled(self.busy || self.dub_choosing || self.dub_download.is_some() || self.deleting || current.is_none() || self.store.is_none())
+                    .disabled(self.busy || self.dub_choosing || self.dub_download.is_some() || self.dub_transcribe.is_some() || self.deleting || current.is_none() || self.store.is_none())
                     .on_click(cx.listener(|s, _, _, cx| s.export_dubbed_video(cx))))
                 .child(Button::new("video-stop").ghost().label(self.tr("Dừng xuất", "Cancel video export"))
                     .disabled(self.video_export.as_ref().is_none_or(|c| c.load(Ordering::Relaxed)))
@@ -579,7 +807,11 @@ impl Studio {
     }
 
     fn export_dubbed_video(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.deleting || self.dub_download.is_some() {
+        if self.busy
+            || self.deleting
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+        {
             return;
         }
         let Some(take) = self.selected.as_ref().filter(|t| t.has_subtitles) else {

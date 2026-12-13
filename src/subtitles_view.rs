@@ -13,6 +13,22 @@ pub(super) enum CueDraft {
 const FILMSTRIP_PIXELS_PER_MS: f32 = 0.045;
 const TIMELINE_LABEL_WIDTH: f32 = 52.;
 
+const PLAYHEAD_COLOR: u32 = 0xe27477;
+
+pub(super) struct PlayheadDrag {
+    start_ms: u64,
+    grab_offset: Pixels,
+    resume: bool,
+}
+
+struct PlayheadGrip;
+
+impl Render for PlayheadGrip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 fn active_cue(cues: &[subtitles::Cue], position: u64) -> Option<usize> {
     cues.iter()
         .take_while(|cue| cue.start_ms <= position)
@@ -41,7 +57,9 @@ impl Studio {
         let editing = self.subtitle_cue_draft.is_some();
         let translated = self.dub_original_transcript.is_some();
         let reviewed = self.dub_reviewed_text.as_ref() == Some(&source);
+        let transcribing = self.dub_transcribe.is_some();
         let enabled = !self.busy
+            && !transcribing
             && !editing
             && count > 0
             && self.worker.is_some()
@@ -58,94 +76,97 @@ impl Studio {
         let title = self
             .dub_source_name()
             .unwrap_or_else(|| self.tr("Dự án mới", "New project").into());
-        let mut view = v_flex()
-            .gap_2()
-            .when(show_list, |view| view.h_full().min_h_0())
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_semibold()
-                            .child(self.tr("Mốc phụ đề", "Cue timeline")),
-                    )
-                    .when(!compact, |toolbar| {
-                        toolbar.child(
-                            Button::new("open-srt")
-                                .outline()
-                                .label(self.tr("Nhập phụ đề…", "Import subtitles…"))
-                                .disabled(self.busy || editing)
-                                .on_click(
-                                    cx.listener(|state, _, window, cx| {
-                                        state.import_srt(window, cx)
-                                    }),
-                                ),
+        let mut view =
+            v_flex()
+                .gap_2()
+                .when(show_list, |view| view.h_full().min_h_0())
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_semibold()
+                                .child(self.tr("Mốc phụ đề", "Cue timeline")),
                         )
-                    })
-                    .child(
-                        Button::new("dub-timeline-mode")
-                            .when(compact, |button| button.h(px(27.)).px_2().text_xs())
-                            .ghost()
-                            .selected(self.dub_timeline_list)
-                            .label(if self.dub_timeline_list {
-                                self.tr("Dòng thời gian", "Filmstrip")
-                            } else {
-                                self.tr("Danh sách", "Cue list")
-                            })
-                            .disabled(show_source)
-                            .on_click(cx.listener(|state, _, _, cx| {
-                                state.dub_timeline_list = !state.dub_timeline_list;
-                                state.follow_dub_playhead(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("dub-timeline-fit")
-                            .when(compact, |button| button.h(px(27.)).px_2().text_xs())
-                            .ghost()
-                            .selected(self.dub_timeline_fit)
-                            .label(self.tr("Vừa khung", "Fit"))
-                            .disabled(show_source || self.dub_timeline_list)
-                            .on_click(cx.listener(|state, _, _, cx| {
-                                state.dub_timeline_fit = !state.dub_timeline_fit;
-                                state.dub_filmstrip_scroll.set_offset(point(px(0.), px(0.)));
-                                state.follow_dub_playhead(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("dub-source-text")
-                            .when(compact, |button| button.h(px(27.)).px_2().text_xs())
-                            .ghost()
-                            .selected(show_source)
-                            .label(self.tr("Văn bản SRT", "Subtitle text"))
-                            .disabled(editing || parsed.is_err())
-                            .on_click(cx.listener(|state, _, _, cx| {
-                                state.subtitle_show_source = !state.subtitle_show_source;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("dub-add-cue")
-                            .when(compact, |button| button.h(px(27.)).px_2().text_xs())
-                            .outline()
-                            .label(self.tr("Thêm câu", "Add cue"))
-                            .disabled(
-                                self.busy || editing || show_source || count >= subtitles::MAX_CUES,
+                        .when(!compact, |toolbar| {
+                            toolbar.child(
+                                Button::new("open-srt")
+                                    .outline()
+                                    .label(self.tr("Nhập phụ đề…", "Import subtitles…"))
+                                    .disabled(self.busy || transcribing || editing)
+                                    .on_click(cx.listener(|state, _, window, cx| {
+                                        state.import_srt(window, cx)
+                                    })),
                             )
-                            .on_click(cx.listener(|state, _, window, cx| {
-                                state.edit_dub_cue(CueDraft::New, window, cx)
-                            })),
-                    ),
-            );
+                        })
+                        .child(
+                            Button::new("dub-timeline-mode")
+                                .when(compact, |button| button.h(px(27.)).px_2().text_xs())
+                                .ghost()
+                                .selected(self.dub_timeline_list)
+                                .label(if self.dub_timeline_list {
+                                    self.tr("Dòng thời gian", "Filmstrip")
+                                } else {
+                                    self.tr("Danh sách", "Cue list")
+                                })
+                                .disabled(show_source)
+                                .on_click(cx.listener(|state, _, _, cx| {
+                                    state.dub_timeline_list = !state.dub_timeline_list;
+                                    state.follow_dub_playhead(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("dub-timeline-fit")
+                                .when(compact, |button| button.h(px(27.)).px_2().text_xs())
+                                .ghost()
+                                .selected(self.dub_timeline_fit)
+                                .label(self.tr("Vừa khung", "Fit"))
+                                .disabled(show_source || self.dub_timeline_list)
+                                .on_click(cx.listener(|state, _, _, cx| {
+                                    state.dub_timeline_fit = !state.dub_timeline_fit;
+                                    state.dub_filmstrip_scroll.set_offset(point(px(0.), px(0.)));
+                                    state.follow_dub_playhead(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("dub-source-text")
+                                .when(compact, |button| button.h(px(27.)).px_2().text_xs())
+                                .ghost()
+                                .selected(show_source)
+                                .label(self.tr("Văn bản SRT", "Subtitle text"))
+                                .disabled(editing || parsed.is_err())
+                                .on_click(cx.listener(|state, _, _, cx| {
+                                    state.subtitle_show_source = !state.subtitle_show_source;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("dub-add-cue")
+                                .when(compact, |button| button.h(px(27.)).px_2().text_xs())
+                                .outline()
+                                .label(self.tr("Thêm câu", "Add cue"))
+                                .disabled(
+                                    self.busy
+                                        || transcribing
+                                        || editing
+                                        || show_source
+                                        || count >= subtitles::MAX_CUES,
+                                )
+                                .on_click(cx.listener(|state, _, window, cx| {
+                                    state.edit_dub_cue(CueDraft::New, window, cx)
+                                })),
+                        ),
+                );
         if show_source {
             view = view.child(
                 Textarea::new(&self.subtitle_text)
                     .h(px(200.))
-                    .disabled(self.busy),
+                    .disabled(self.busy || transcribing),
             );
         } else if !self.dub_timeline_list || cues.is_empty() {
             let track_width = viewport.width
@@ -174,7 +195,7 @@ impl Studio {
                             .ghost()
                             .w_full()
                             .selected(playing || matches!(self.subtitle_cue_draft, Some(CueDraft::Edit(current)) if current == index))
-                            .disabled(self.busy || editing)
+                            .disabled(self.busy || transcribing || editing)
                             .accessibility_label(format!("{timing} {}", cue.text))
                             .child(
                                 h_flex()
@@ -279,7 +300,7 @@ impl Studio {
         let import_subtitles = Button::new("dub-inspector-import-srt")
             .outline()
             .label(self.tr("Mở SRT/WebVTT…", "Import SRT/WebVTT…"))
-            .disabled(self.busy || editing)
+            .disabled(self.busy || transcribing || editing)
             .on_click(cx.listener(|state, _, window, cx| state.import_srt(window, cx)));
         let mut controls = v_flex()
             .gap_3()
@@ -386,6 +407,7 @@ impl Studio {
             DubInspector::Transcript => v_flex()
                 .gap_3()
                 .child(import_subtitles)
+                .child(self.whisper_button(cx))
                 .children(cue_editor)
                 .into_any_element(),
             DubInspector::Review => self
@@ -417,6 +439,7 @@ impl Studio {
                             .p_3()
                             .child(panel)
                             .children(self.dub_ai_progress(cx))
+                            .children(self.whisper_progress(cx))
                             .child(
                                 div()
                                     .border_t_1()
@@ -492,7 +515,12 @@ impl Studio {
                     .child(
                         Button::new("dub-import-video")
                             .primary()
-                            .disabled(self.busy || self.dub_choosing || self.dub_download.is_some())
+                            .disabled(
+                                self.busy
+                                    || self.dub_choosing
+                                    || self.dub_download.is_some()
+                                    || self.dub_transcribe.is_some(),
+                            )
                             .label(self.tr("Nhập video…", "Import video…"))
                             .on_click(cx.listener(|state, _, window, cx| {
                                 state.open_dub_import(window, cx)
@@ -615,7 +643,7 @@ impl Studio {
     }
 
     pub(super) fn follow_dub_playhead(&self, cx: &App) {
-        if self.subtitle_show_source {
+        if self.subtitle_show_source || self.dub_playhead_drag.is_some() {
             return;
         }
         let position = self.dub_player.position_ms;
@@ -631,15 +659,48 @@ impl Studio {
             let width = scroll.bounds().size.width;
             if width > px(0.) {
                 let playhead = px(position as f32 * FILMSTRIP_PIXELS_PER_MS);
-                let visible = playhead + offset.x;
-                if visible < px(0.) || visible > width * 0.75 {
-                    let anchor = if visible < px(0.) { 0.30 } else { 0.75 };
-                    scroll.set_offset(point(
-                        (width * anchor - playhead).clamp(-scroll.max_offset().x, px(0.)),
-                        offset.y,
-                    ));
-                }
+                scroll.set_offset(point(
+                    (width * 0.5 - playhead).clamp(-scroll.max_offset().x, px(0.)),
+                    offset.y,
+                ));
             }
+        }
+    }
+
+    fn begin_playhead_drag(&mut self, pointer: Pixels, playhead: Pixels) {
+        let scroll = &self.dub_filmstrip_scroll;
+        self.dub_playhead_drag = Some(PlayheadDrag {
+            start_ms: self.dub_player.position_ms,
+            grab_offset: pointer - (scroll.bounds().left() + scroll.offset().x + playhead),
+            resume: self.dub_player.is_playing(),
+        });
+        self.pause_dub_player();
+    }
+
+    fn move_playhead(
+        &mut self,
+        pointer: Pixels,
+        pixels_per_ms: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = &self.dub_playhead_drag else {
+            return;
+        };
+        let scroll = &self.dub_filmstrip_scroll;
+        let distance = pointer - drag.grab_offset - scroll.bounds().left() - scroll.offset().x;
+        let time = (f32::from(distance) / pixels_per_ms).round() as u64;
+        self.set_dub_position(time.min(self.dub_duration()), window, cx);
+        cx.notify();
+    }
+
+    fn end_playhead_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.dub_playhead_drag.take() else {
+            return;
+        };
+        let position = self.dub_player.position_ms;
+        if drag.resume || position != drag.start_ms {
+            self.seek_dub_player(position, drag.resume, window, cx);
         }
     }
 
@@ -652,7 +713,7 @@ impl Studio {
     ) -> impl IntoElement + use<> {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let editing = self.subtitle_cue_draft.is_some();
+        let editing = self.subtitle_cue_draft.is_some() || self.dub_transcribe.is_some();
         let video_end = self
             .dub_preview
             .as_ref()
@@ -663,6 +724,7 @@ impl Studio {
             .map(|cue| cue.end_ms)
             .max()
             .unwrap_or(0)
+            .max(self.dub_duration())
             .max(video_end)
             .max(1_000);
         let step = if self.dub_timeline_fit {
@@ -675,13 +737,14 @@ impl Studio {
         } else {
             (end as f32 * FILMSTRIP_PIXELS_PER_MS + 22.).max(480.)
         };
-        let position = |time| {
-            if self.dub_timeline_fit {
-                time as f32 * width / end as f32
-            } else {
-                time as f32 * FILMSTRIP_PIXELS_PER_MS
-            }
+        let pixels_per_ms = if self.dub_timeline_fit {
+            width / end as f32
+        } else {
+            FILMSTRIP_PIXELS_PER_MS
         };
+        let position = |time| time as f32 * pixels_per_ms;
+        let playhead = px(position(self.dub_player.position_ms.min(end)));
+        let can_seek = self.dub_duration() > 0;
         let ruler_height = if compact { 19. } else { 24. };
         let video_height = if compact { 20. } else { 30. };
         let cue_height = if compact { 19. } else { 27. };
@@ -712,6 +775,23 @@ impl Studio {
                     .min_w_0()
                     .overflow_x_scroll()
                     .track_scroll(&self.dub_filmstrip_scroll)
+                    .on_drag_move(cx.listener(
+                        move |state, event: &DragMoveEvent<PlayheadGrip>, window, cx| {
+                            state.move_playhead(event.event.position.x, pixels_per_ms, window, cx);
+                        },
+                    ))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|state, _, window, cx| {
+                            state.end_playhead_drag(window, cx);
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|state, _, window, cx| {
+                            state.end_playhead_drag(window, cx);
+                        }),
+                    )
                     .child(
                         div()
                             .relative()
@@ -730,7 +810,7 @@ impl Studio {
                                     .text_xs()
                                     .text_color(muted)
                                     .label(subtitles::stamp(time)[..8].to_owned())
-                                    .disabled(video_end == 0)
+                                    .disabled(!can_seek)
                                     .on_click(cx.listener(move |state, _, window, cx| {
                                         state.seek_dub_player(
                                             time,
@@ -807,17 +887,51 @@ impl Studio {
                             .child(
                                 div()
                                     .absolute()
-                                    .left(px(position(self.dub_player.position_ms.min(end))))
+                                    .left(playhead)
                                     .top_0()
                                     .h_full()
                                     .w(px(1.))
-                                    .bg(rgb(0xe27477)),
-                            ),
+                                    .bg(rgb(PLAYHEAD_COLOR)),
+                            )
+                            .children(can_seek.then(|| {
+                                div()
+                                    .id("dub-playhead-grip")
+                                    .absolute()
+                                    .top_0()
+                                    .left((playhead - px(8.)).max(px(0.)))
+                                    .w(px(17.))
+                                    .h(px(14.))
+                                    .rounded_b_md()
+                                    .bg(rgb(PLAYHEAD_COLOR))
+                                    .cursor_col_resize()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(px(5.))
+                                            .h(px(6.))
+                                            .border_x_1()
+                                            .border_color(rgb(0x64232a)),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |state, event: &MouseDownEvent, _, cx| {
+                                            state.begin_playhead_drag(event.position.x, playhead);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_drag(PlayheadGrip, |_, _, _, cx| cx.new(|_| PlayheadGrip))
+                            })),
                     ),
             )
     }
 
     fn edit_dub_cue(&mut self, draft: CueDraft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dub_transcribe.is_some() {
+            return;
+        }
         let source = self.subtitle_text.read(cx).value();
         let Ok(cues) = subtitles::parse(&source) else {
             return;
@@ -971,7 +1085,7 @@ impl Studio {
                 "The selected service receives the cue text. Timing and original text are preserved.",
             )))
             .child(Button::new("dub-translate").primary().label(self.tr("Dịch phụ đề", "Translate cues"))
-                .disabled(self.busy || self.dub_download.is_some() || self.subtitle_cue_draft.is_some() || count == 0 || (uses_api && !self.ai_profiles.has_selection()))
+                .disabled(self.busy || self.dub_download.is_some() || self.dub_transcribe.is_some() || self.subtitle_cue_draft.is_some() || count == 0 || (uses_api && !self.ai_profiles.has_selection()))
                 .on_click(cx.listener(|state, _, window, cx| state.start_dub_ai(false, window, cx))))
             .when(self.dub_original_transcript.is_some(), |panel| panel.child(
                 Button::new("dub-review-cues").outline().label(self.tr("Xem lại phụ đề đã dịch", "Review translated cues"))
@@ -1017,7 +1131,7 @@ impl Studio {
             )))
             .child(Button::new("dub-ai-review").primary()
                 .label(self.tr("Duyệt bằng AI", "Review with AI"))
-                .disabled(self.busy || editing || count == 0 || !self.ai_profiles.has_selection())
+                .disabled(self.busy || self.dub_transcribe.is_some() || editing || count == 0 || !self.ai_profiles.has_selection())
                 .on_click(cx.listener(|state, _, window, cx| state.start_dub_ai(true, window, cx))))
             .child(Button::new("dub-mark-reviewed").outline()
                 .label(if reviewed {
@@ -1025,7 +1139,7 @@ impl Studio {
                 } else {
                     self.tr("Đánh dấu đã duyệt", "Mark reviewed")
                 })
-                .disabled(self.busy || editing || count == 0 || reviewed)
+                .disabled(self.busy || self.dub_transcribe.is_some() || editing || count == 0 || reviewed)
                 .on_click(cx.listener(|state, _, _, cx| {
                     state.dub_reviewed_text = Some(state.subtitle_text.read(cx).value());
                     cx.notify();
@@ -1085,7 +1199,11 @@ impl Studio {
     }
 
     fn start_dub_ai(&mut self, review: bool, window: &Window, cx: &mut Context<Self>) {
-        if self.busy || self.dub_download.is_some() || self.subtitle_cue_draft.is_some() {
+        if self.busy
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+            || self.subtitle_cue_draft.is_some()
+        {
             return;
         }
         let current = self.subtitle_text.read(cx).value().to_string();
@@ -1216,6 +1334,9 @@ impl Studio {
     }
 
     fn import_srt(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.dub_transcribe.is_some() {
+            return;
+        }
         let original = self.subtitle_text.read(cx).value();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1255,7 +1376,8 @@ impl Studio {
                         Ok(Some(text))
                             if state.subtitle_text.read(cx).value() == original
                                 && state.subtitle_cue_draft.is_none()
-                                && !state.busy =>
+                                && !state.busy
+                                && state.dub_transcribe.is_none() =>
                         {
                             state
                                 .subtitle_text
@@ -1285,6 +1407,7 @@ impl Studio {
 
     fn run_srt(&mut self, cx: &mut Context<Self>) {
         if self.busy
+            || self.dub_transcribe.is_some()
             || self.subtitle_cue_draft.is_some()
             || self.store.is_none()
             || !self.dub_ready_to_generate(cx)

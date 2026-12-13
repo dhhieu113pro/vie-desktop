@@ -498,6 +498,16 @@ fn video_duration(video: &Path, scratch: &Path, cancel: &AtomicBool) -> Result<f
     checked_duration(duration)
 }
 
+pub(crate) fn validate_speech_source(
+    video: &Path,
+    scratch: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    local_input(video, &["mp4", "mov"], MAX_SOURCE_BYTES)?;
+    video_duration(video, scratch, cancel)?;
+    Ok(())
+}
+
 pub fn export(
     video: &Path,
     narration: &Path,
@@ -628,6 +638,7 @@ mod tests {
         );
         assert!(local_input(dir.path(), &["mp4"], MAX_SOURCE_BYTES).is_err());
         assert!(checked_duration(f64::NAN).is_err());
+        assert!(checked_duration(1800.0).is_ok());
         assert!(checked_duration(1800.5).is_err());
         assert!(
             export(&input, &input, &input, &input, &AtomicBool::default())

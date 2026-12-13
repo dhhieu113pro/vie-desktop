@@ -233,7 +233,7 @@ impl Studio {
         self.selected.as_ref().filter(|take| take.has_subtitles)
     }
 
-    fn dub_duration(&self) -> u64 {
+    pub(super) fn dub_duration(&self) -> u64 {
         let source = self.dub_source_duration();
         if self.dub_player.dubbed {
             source.max(
@@ -256,10 +256,11 @@ impl Studio {
 
     pub(super) fn stop_dub_player(&mut self, window: &mut Window) {
         self.pause_dub_player();
+        self.dub_playhead_drag = None;
         self.set_dub_frame(None, window);
     }
 
-    fn pause_dub_player(&mut self) {
+    pub(super) fn pause_dub_player(&mut self) {
         if let Some(cancel) = self.dub_player.pending.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -272,7 +273,12 @@ impl Studio {
         }
     }
 
-    fn set_dub_position(&mut self, at_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_dub_position(
+        &mut self,
+        at_ms: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dub_player.position_ms = at_ms;
         self.follow_dub_playhead(cx);
         if self.dub_player.dragging {
@@ -801,7 +807,7 @@ mod tests {
             .map_err(|error| anyhow!("{error}"))?;
         assert!(decoder.take(2048).any(|sample| sample.abs() > 0.01));
 
-        let mut frames = FrameStream::open(&source, 1000)?;
+        let frames = FrameStream::open(&source, 1000)?;
         let first = frames.frames.recv_timeout(Duration::from_secs(8))??;
         let second = frames.frames.recv_timeout(Duration::from_secs(8))??;
         assert_eq!(first.len(), (WIDTH * HEIGHT * 4) as usize);
