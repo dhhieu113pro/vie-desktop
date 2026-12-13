@@ -696,6 +696,7 @@ mod tests {
             std::env::var_os("VIE_DUBBING_TEST_REAL_VOICE").map(|_| Backend::from_env().unwrap());
         let (audio, captions) = subtitles::render(
             subtitles::Job {
+                voices: vec![],
                 cues: subtitles::parse(
                     "1\n00:00:01,200 --> 00:00:02,000\nThe video still holds.\n",
                 )

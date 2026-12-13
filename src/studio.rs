@@ -522,6 +522,7 @@ impl StudioWorker {
                                 let cues = batch::caption_cues(&job.request.text)?;
                                 let (audio, srt) = subtitles::render(
                                     subtitles::Job {
+                                        voices: vec![],
                                         cues,
                                         progress: Default::default(),
                                     },

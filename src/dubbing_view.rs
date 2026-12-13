@@ -93,6 +93,7 @@ impl Studio {
                             )
                             .on_click(cx.listener(|s, _, window, cx| {
                                 s.reset_dub_player(window, cx);
+                                s.speakers = Default::default();
                                 s.dub_source = None;
                                 s.clear_dub_preview();
                                 s.dub_downloaded_source = None;
@@ -146,9 +147,8 @@ impl Studio {
                 self.tr("Đang hủy…", "Cancelling…")
             } else {
                 match progress.phase.load(Ordering::Relaxed) {
-                    speech::TRANSFERRING => {
-                        self.tr("Đang tải mô hình Whisper…", "Downloading Whisper model…")
-                    }
+                    speech::TRANSFERRING => self.tr("Đang tải mô hình…", "Downloading model…"),
+                    speech::DETECTING => self.tr("Phân tích giọng…", "Detecting speakers…"),
                     speech::EXTRACTING => self.tr("Đang chuẩn bị âm thanh…", "Preparing audio…"),
                     speech::TRANSCRIBING => self.tr("Đang tạo phụ đề…", "Transcribing…"),
                     _ => self.tr(
@@ -171,7 +171,7 @@ impl Studio {
                 .child(
                     Button::new("whisper-cancel")
                         .outline()
-                        .label(self.tr("Hủy tạo phụ đề", "Cancel transcription"))
+                        .label(self.tr("Hủy", "Cancel"))
                         .disabled(progress.cancelled.load(Ordering::Relaxed))
                         .on_click(cx.listener(|state, _, _, cx| {
                             if let Some(progress) = &state.dub_transcribe {
@@ -268,6 +268,9 @@ impl Studio {
         })
         .detach();
 
+        self.watch_speech(cx);
+    }
+    pub(super) fn watch_speech(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -569,6 +572,7 @@ impl Studio {
                     match result {
                         Ok(video) => {
                             state.reset_dub_player(window, cx);
+                            state.speakers = Default::default();
                             state.dub_source = Some(video.path);
                             state.dub_downloaded_source = Some(Arc::new(video.directory));
                             match video.transcript {
@@ -704,6 +708,7 @@ impl Studio {
             })
         {
             self.reset_dub_player(window, cx);
+            self.speakers = Default::default();
             self.dub_source = Some(path);
             self.dub_downloaded_source = None;
             self.load_dub_preview(0, cx);

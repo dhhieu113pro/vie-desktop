@@ -39,6 +39,7 @@ fn active_cue(cues: &[subtitles::Cue], position: u64) -> Option<usize> {
 pub(super) enum DubInspector {
     Video,
     Transcript,
+    Speakers,
     Translate,
     Dub,
     Review,
@@ -209,7 +210,7 @@ impl Studio {
                                             .child(timing),
                                     )
                                     .child(
-                                        div().flex_1().min_w_0().truncate().text_color(color).child(cue.text.clone()),
+                                        div().flex_1().min_w_0().truncate().text_color(color).child(self.speakers.caption(cue)),
                                     ),
                             )
                             .on_click(cx.listener(move |state, _, window, cx| {
@@ -357,7 +358,7 @@ impl Studio {
                             })),
                     ),
             );
-        if let Err(error) = parsed {
+        if let Err(error) = &parsed {
             view = view.child(
                 div()
                     .text_sm()
@@ -382,6 +383,7 @@ impl Studio {
                 [
                     (DubInspector::Video, self.tr("Video", "Video")),
                     (DubInspector::Transcript, self.tr("Phụ đề", "Transcript")),
+                    (DubInspector::Speakers, self.tr("Người nói", "Speakers")),
                     (DubInspector::Translate, self.tr("Dịch", "Translate")),
                     (DubInspector::Review, self.tr("Duyệt", "Review")),
                     (DubInspector::Dub, self.tr("Giọng", "Dub")),
@@ -410,6 +412,7 @@ impl Studio {
                 .child(self.whisper_button(cx))
                 .children(cue_editor)
                 .into_any_element(),
+            DubInspector::Speakers => self.speakers_panel(cues, cx).into_any_element(),
             DubInspector::Review => self
                 .dub_review_panel(translated, reviewed, editing, count, cx)
                 .children(cue_editor)
@@ -873,7 +876,7 @@ impl Studio {
                                                     .text_xs()
                                                     .text_color(rgb(0xffffff))
                                                     .truncate()
-                                                    .child(cue.text.clone()),
+                                                    .child(self.speakers.caption(cue)),
                                             )
                                             .on_click(cx.listener(move |state, _, window, cx| {
                                                 state.edit_dub_cue(
@@ -1440,9 +1443,11 @@ impl Studio {
         };
         let count = cues.len();
         let progress = Arc::new(dialogue::Progress::default());
+        let speaker_ids: Vec<_> = cues.iter().map(|c| self.speakers.speaker(c)).collect();
         let receiver = match worker.subtitles(
             request,
             subtitles::Job {
+                voices: self.speakers.plan(&cues, self.engine, language),
                 cues,
                 progress: progress.clone(),
             },
@@ -1470,6 +1475,7 @@ impl Studio {
                 match result {
                     Ok(take) => {
                         state.playback = None;
+                        state.speakers.rendered = Some((take.id.clone(), speaker_ids));
                         state.selected = Some(take.clone());
                         state.takes.insert(0, take);
                         state.refresh_dub_take();
@@ -1502,5 +1508,276 @@ impl Studio {
             }
         })
         .detach();
+    }
+}
+
+impl Studio {
+    fn detect_speakers(&mut self, cx: &mut Context<Self>) {
+        if self.busy
+            || self.dub_transcribe.is_some()
+            || self.dub_download.is_some()
+            || self.dub_choosing
+        {
+            return;
+        }
+        let (Some(video), Some(store)) = (self.dub_source.clone(), self.store.as_ref()) else {
+            return;
+        };
+        let root = store.root().to_owned();
+        let downloaded = self.dub_downloaded_source.clone();
+        let p = Arc::new(speech::Progress::default());
+        self.dub_transcribe = Some(p.clone());
+        self.message = None;
+        self.watch_speech(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let progress = p.clone();
+            let source = video.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let _lease = downloaded;
+                    speakers::detect(&video, &root, &progress, 0.65)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.dub_transcribe = None;
+                if !p.cancelled.load(Ordering::Relaxed)
+                    && state.dub_source.as_ref() == Some(&source)
+                {
+                    match result {
+                        Ok(cast) => state.speakers = cast,
+                        Err(error) => state.message = Some(format!("{error:#}")),
+                    }
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+
+    fn speakers_panel(
+        &self,
+        cues: &[subtitles::Cue],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let disabled = self.busy
+            || self.dub_transcribe.is_some()
+            || self.dub_download.is_some()
+            || self.dub_choosing;
+        let mut panel = v_flex().gap_2().child(
+            Button::new("detect-speakers")
+                .primary()
+                .label(self.tr("Phân tích người nói", "Detect speakers"))
+                .disabled(disabled || self.dub_source.is_none())
+                .on_click(cx.listener(|s, _, _, cx| s.detect_speakers(cx))),
+        );
+        let cast = &self.speakers;
+        if cast.count == 0 {
+            return panel.child(div().text_sm().child(self.tr(
+                "Phân tích trên máy. Lần đầu tải 47 MB.",
+                "Local analysis. First use downloads 47 MB.",
+            )));
+        }
+        if self.dub_transcribe.is_some() {
+            return panel;
+        }
+        let prefix = self.tr("Người nói", "Speaker");
+        let default = self.tr("Giọng mặc định", "Default voice");
+        let choices = voice_catalog::visible(
+            self.engine,
+            self.dub_speech_language().unwrap_or(self.language),
+            voice_catalog::VoiceFilter::All,
+            "",
+        );
+        let count = cast.count;
+        panel = panel.child(
+            Button::new("clear-speakers")
+                .ghost()
+                .label(self.tr("Xóa phân vai", "Clear assignments"))
+                .disabled(disabled)
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.speakers = Default::default();
+                    cx.notify()
+                })),
+        );
+        if let Some(index) = active_cue(cues, self.dub_player.position_ms) {
+            let c = &cues[index];
+            let key = (c.start_ms, c.end_ms);
+            let current = cast.speaker(c);
+            let studio = cx.entity().downgrade();
+            panel = panel.child(
+                Button::new("cue-speaker")
+                    .outline()
+                    .dropdown_caret(true)
+                    .disabled(disabled)
+                    .label(format!(
+                        "#{} · {}",
+                        index + 1,
+                        current
+                            .map_or_else(|| default.to_string(), |i| format!("{prefix} {}", i + 1))
+                    ))
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for i in 0..count {
+                            let owner = studio.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("{prefix} {}", i + 1))
+                                    .checked(current == Some(i))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = owner.update(cx, |s, cx| {
+                                            s.speakers.assignments.insert(key, i);
+                                            cx.notify()
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
+        }
+        let ids = cast
+            .rendered
+            .as_ref()
+            .filter(|(key, _)| self.selected.as_ref().is_some_and(|t| &t.id == key))
+            .map(|(_, ids)| ids.as_slice())
+            .unwrap_or_default();
+        let mut rows: Vec<_> = (0..count)
+            .map(|id| {
+                let total: u64 = cast
+                    .turns
+                    .iter()
+                    .filter(|t| t.2 == id)
+                    .map(|t| t.1 - t.0)
+                    .sum();
+                (id, total)
+            })
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+        for (id, total) in rows {
+            let Some(&(start, end, _)) = cast
+                .turns
+                .iter()
+                .filter(|t| t.2 == id)
+                .max_by_key(|t| t.1 - t.0)
+            else {
+                continue;
+            };
+            let studio = cx.entity().downgrade();
+            let mut options = vec![(None, default)];
+            options.extend(choices.iter().map(|r| (Some(r.voice.id), r.voice.label)));
+            let selected = cast.voices.get(&id).copied();
+            let label = options
+                .iter()
+                .find(|r| r.0 == selected)
+                .map_or(default, |r| r.1);
+            let preview = ids
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v == Some(id))
+                .filter_map(|(i, _)| self.dub_player.take_captions.get(i))
+                .max_by_key(|c| c.end_ms - c.start_ms)
+                .map(|c| (c.start_ms, c.end_ms));
+            panel = panel.child(
+                v_flex()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(div().text_sm().font_semibold().child(format!(
+                        "{prefix} {} · {}:{:02}",
+                        id + 1,
+                        total / 60000,
+                        total / 1000 % 60
+                    )))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("source-turn", id))
+                                    .ghost()
+                                    .label(self.tr("Gốc", "Original"))
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.speakers.solo = None;
+                                        s.speakers.muted.remove(&id);
+                                        s.switch_dub_version(false, w, cx);
+                                        s.play_dub_cue(start, end.min(start + 8000), w, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("dub-turn", id))
+                                    .ghost()
+                                    .label(self.tr("Đã lồng", "Dubbed"))
+                                    .disabled(preview.is_none())
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        if let Some((a, b)) = preview {
+                                            s.speakers.solo = None;
+                                            s.speakers.muted.remove(&id);
+                                            s.switch_dub_version(true, w, cx);
+                                            s.play_dub_cue(a, b, w, cx)
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("solo-speaker", id))
+                                    .ghost()
+                                    .selected(cast.solo == Some(id))
+                                    .label("Solo")
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.speakers.solo =
+                                            (s.speakers.solo != Some(id)).then_some(id);
+                                        s.speakers.muted.remove(&id);
+                                        cx.notify()
+                                    })),
+                            )
+                            .child(
+                                Button::new(("mute-speaker", id))
+                                    .ghost()
+                                    .selected(cast.muted.contains(&id))
+                                    .label(self.tr("Tắt tiếng", "Mute"))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if !s.speakers.muted.remove(&id) {
+                                            s.speakers.muted.insert(id);
+                                        }
+                                        if s.speakers.solo == Some(id) {
+                                            s.speakers.solo = None
+                                        }
+                                        cx.notify()
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new(("speaker-voice", id))
+                            .outline()
+                            .label(label)
+                            .disabled(disabled)
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for &(voice, name) in &options {
+                                    let owner = studio.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(name)
+                                            .checked(voice == selected)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = owner.update(cx, |s, cx| {
+                                                    if let Some(v) = voice {
+                                                        s.speakers.voices.insert(id, v);
+                                                    } else {
+                                                        s.speakers.voices.remove(&id);
+                                                    }
+                                                    cx.notify()
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
+            );
+        }
+        panel
     }
 }

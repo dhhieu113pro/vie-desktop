@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = {"StoreLogo.png": 50, "Square150x150Logo.png": 150, "Square44x44Logo.png": 44}
 LICENSES = ("Vie-NOTICE.md", "Vie-LICENSE.txt", "ONNX-LICENSE.txt", "ONNX-ThirdPartyNotices.txt",
             "SeaG2P-LICENSE.txt", "SoXR-LICENCE.txt")
+SPEAKER_DLLS = ("sherpa-onnx-c-api.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll")
 RUNTIME_DLLS = ("onnxruntime.dll", "onnxruntime_providers_shared.dll", "sea_g2p_rs.dll")
 
 
@@ -90,6 +91,10 @@ def stage(args, folder):
         "sea_g2p_rs.dll": args.sea,
     }
     require_x64_pe(args.exe, dll=False)
+    # Windows resolves the diarizer imports before the app configures the
+    # separate synthesis runtime in runtime/.
+    for name in SPEAKER_DLLS:
+        require_x64_pe(args.exe.with_name(name), dll=True)
     for dll in runtime.values():
         require_x64_pe(dll, dll=True)
     for notice in LICENSES:
@@ -105,6 +110,8 @@ def stage(args, folder):
     for filename, size in ASSETS.items():
         (folder / "Assets" / filename).write_bytes(png_icon(size))
     shutil.copyfile(args.exe, folder / "vie-desktop.exe")
+    for name in SPEAKER_DLLS:
+        shutil.copyfile(args.exe.with_name(name), folder / name)
     for filename, path in runtime.items():
         shutil.copyfile(path, folder / "runtime" / filename)
     for filename in LICENSES:

@@ -196,6 +196,7 @@ pub fn srt(cues: &[Cue]) -> String {
 }
 
 pub struct Job {
+    pub voices: Vec<Option<String>>,
     pub cues: Vec<Cue>,
     pub progress: Arc<Progress>,
 }
@@ -226,7 +227,11 @@ pub fn render(
         let request = Request {
             text: spoken,
             engine: settings.engine,
-            voice: settings.voice.clone(),
+            voice: job
+                .voices
+                .get(index)
+                .and_then(Clone::clone)
+                .unwrap_or_else(|| settings.voice.clone()),
             language: settings.language.clone(),
             speed: settings.speed,
         };
@@ -381,10 +386,19 @@ mod tests {
         let (result, srt) = render(
             Job {
                 cues,
+                voices: vec![Some("speaker-a".into()), None],
                 progress: p.clone(),
             },
             &request,
             |r| {
+                assert_eq!(
+                    r.voice,
+                    if r.text == "One" {
+                        "speaker-a"
+                    } else {
+                        "af_heart"
+                    }
+                );
                 if r.text == "One" {
                     audio(&[1, 2, 3])
                 } else {

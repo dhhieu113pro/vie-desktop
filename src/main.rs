@@ -34,6 +34,7 @@ mod models;
 mod models_view;
 mod preferences;
 mod runtime_privacy;
+mod speakers;
 mod speech;
 mod studio;
 mod studio_layout;
@@ -175,6 +176,7 @@ struct Studio {
     dub_link: Entity<InputState>,
     dub_douyin_cookies: Option<PathBuf>,
     dub_download: Option<Arc<dubbing::DownloadProgress>>,
+    speakers: speakers::Cast,
     dub_transcribe: Option<Arc<speech::Progress>>,
     dub_downloaded_source: Option<Arc<tempfile::TempDir>>,
     dub_preview: Option<Result<dubbing::Preview, String>>,
@@ -415,6 +417,7 @@ impl Studio {
             dub_link,
             dub_douyin_cookies: None,
             dub_download: None,
+            speakers: Default::default(),
             dub_transcribe: None,
             dub_downloaded_source: None,
             dub_preview: None,

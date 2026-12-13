@@ -21,6 +21,7 @@ pub const MODEL_SHA256: &str = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc
 pub const CONTACTING: u8 = 0;
 pub const TRANSFERRING: u8 = 1;
 pub const EXTRACTING: u8 = 2;
+pub const DETECTING: u8 = 4;
 pub const TRANSCRIBING: u8 = 3;
 
 #[derive(Default)]
@@ -48,7 +49,7 @@ impl Progress {
                 (total > 0)
                     .then(|| (self.received.load(Ordering::Relaxed) * 100 / total).min(100) as u8)
             }
-            TRANSCRIBING => Some(self.percent.load(Ordering::Relaxed).min(100)),
+            TRANSCRIBING | DETECTING => Some(self.percent.load(Ordering::Relaxed).min(100)),
             _ => None,
         }
     }
@@ -89,7 +90,7 @@ fn model_ready(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.len() == MODEL_BYTES)
 }
 
-fn stream_model(
+pub(crate) fn stream_model(
     mut input: impl Read,
     mut file: impl Write,
     bytes: u64,
@@ -216,7 +217,7 @@ fn decode_wav(input: impl Read) -> Result<Vec<f32>> {
 }
 
 pub fn transcribe(video: &Path, root: &Path, progress: &Progress) -> Result<Transcript> {
-    use std::ffi::{OsStr, c_void};
+    use std::ffi::c_void;
     use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
     unsafe extern "C" fn progress_callback(
@@ -243,42 +244,7 @@ pub fn transcribe(video: &Path, root: &Path, progress: &Progress) -> Result<Tran
     crate::dubbing::validate_speech_source(video, scratch.path(), &progress.cancelled)?;
     let model = ensure_model(root, progress)?;
     progress.check()?;
-    progress.phase.store(EXTRACTING, Ordering::Relaxed);
-    crate::media::ffmpeg(
-        scratch.path(),
-        crate::media::LOCAL
-            .iter()
-            .chain(crate::dubbing::VIDEO)
-            .chain(&["-i"])
-            .map(OsStr::new)
-            .chain([video.as_os_str()])
-            .chain(
-                [
-                    "-map",
-                    "0:a:0",
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-c:a",
-                    "pcm_s16le",
-                    "speech.wav",
-                ]
-                .map(OsStr::new),
-            ),
-        &progress.cancelled,
-    )
-    .context("Extract audio from the source video")?;
-
-    let samples = decode_wav(std::io::BufReader::new(File::open(
-        scratch.path().join("speech.wav"),
-    )?))?;
-    ensure!(
-        !samples.is_empty(),
-        "The source video has no audio samples."
-    );
-    progress.check()?;
+    let samples = extract_audio(video, scratch.path(), progress)?;
     let mut config = WhisperContextParameters::default();
     config.use_gpu(false);
     let context =
@@ -501,4 +467,45 @@ mod tests {
         assert!(samples[0].abs() < 0.01);
         assert!((samples[1] - 0.5).abs() < 0.01);
     }
+}
+
+pub fn extract_audio(video: &Path, scratch: &Path, progress: &Progress) -> Result<Vec<f32>> {
+    use std::ffi::OsStr;
+    progress.phase.store(EXTRACTING, Ordering::Relaxed);
+    crate::media::ffmpeg(
+        scratch,
+        crate::media::LOCAL
+            .iter()
+            .chain(crate::dubbing::VIDEO)
+            .chain(&["-i"])
+            .map(OsStr::new)
+            .chain([video.as_os_str()])
+            .chain(
+                [
+                    "-map",
+                    "0:a:0",
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    "speech.wav",
+                ]
+                .map(OsStr::new),
+            ),
+        &progress.cancelled,
+    )
+    .context("Extract audio from the source video")?;
+
+    let samples = decode_wav(std::io::BufReader::new(File::open(
+        scratch.join("speech.wav"),
+    )?))?;
+    ensure!(
+        !samples.is_empty(),
+        "The source video has no audio samples."
+    );
+    progress.check()?;
+    Ok(samples)
 }

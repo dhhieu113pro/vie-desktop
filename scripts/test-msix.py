@@ -34,7 +34,7 @@ class Staging(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)
-        for name in msix.RUNTIME_DLLS:
+        for name in msix.RUNTIME_DLLS + msix.SPEAKER_DLLS:
             fixture_pe(self.path / name)
         fixture_pe(self.path / "release.exe", dll=False)
         self.notices = self.path / "notice-inputs"
@@ -53,6 +53,8 @@ class Staging(unittest.TestCase):
 
     def test_complete_cli_stage(self):
         subprocess.run(self.command, check=True)
+        for name in msix.SPEAKER_DLLS:
+            self.assertTrue((self.output / name).is_file())
         root = ET.parse(self.output / "AppxManifest.xml").getroot()
         identity = root.find(f"{{{FOUNDATION}}}Identity")
         self.assertEqual(identity.get("Publisher"), "CN=Test & Co, O=Example")

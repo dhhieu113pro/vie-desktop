@@ -26,7 +26,7 @@ pub(super) struct Player {
     pending: Option<Arc<AtomicBool>>,
     running: Option<Running>,
     source_audio: Option<Arc<SourceAudio>>,
-    take_captions: Vec<subtitles::Cue>,
+    pub(super) take_captions: Vec<subtitles::Cue>,
 }
 
 struct SourceAudio {
@@ -568,6 +568,23 @@ impl Studio {
             }
         }
         let position = player.start_ms + elapsed.as_millis() as u64;
+        if let Some(audio) = &player.audio {
+            let take = if self.dub_player.dubbed {
+                self.selected
+                    .as_ref()
+                    .map(|t| (t.id.as_str(), self.dub_player.take_captions.as_slice()))
+            } else {
+                None
+            };
+            let volume = if self.dub_player.muted || !self.speakers.audible(position, take) {
+                0.
+            } else {
+                1.
+            };
+            if audio.sink.volume() != volume {
+                audio.sink.set_volume(volume)
+            }
+        }
         let ended = position >= player.end_ms;
         let position = position.min(player.end_ms);
         if let Some(frame) = frame {
