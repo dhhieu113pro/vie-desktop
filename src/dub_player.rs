@@ -402,7 +402,7 @@ impl Studio {
             return;
         }
         let cached = self.dub_player.source_audio.clone();
-        let downloaded = self.dub_downloaded_source.clone();
+
         if let Some(cancel) = self.dub_preview_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -415,7 +415,6 @@ impl Studio {
             let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    let _downloaded = downloaded;
                     let source_audio = if !dubbed && cached.is_none() {
                         source
                             .as_ref()

@@ -14,6 +14,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Cast {
+    pub model: crate::diarize::Model,
     pub turns: Vec<(u64, u64, usize)>,
     pub suggestions: Vec<crate::voice_match::Suggestion>,
     // No entry means automatic. An explicit None selects the global voice.
@@ -115,7 +116,12 @@ impl Cast {
     }
 }
 
-fn model(root: &Path, progress: &Progress, archive: bool) -> Result<PathBuf> {
+fn model(
+    root: &Path,
+    progress: &Progress,
+    archive: bool,
+    choice: crate::diarize::Model,
+) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
     let dir = root.join("Models/speakers");
     fs::create_dir_all(&dir)?;
@@ -125,6 +131,13 @@ fn model(root: &Path, progress: &Progress, archive: bool) -> Result<PathBuf> {
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
             6958444,
             "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488",
+        )
+    } else if choice == crate::diarize::Model::CamPlus {
+        (
+            "camplus.onnx",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+            28281165,
+            "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
         )
     } else {
         (
@@ -177,15 +190,28 @@ fn model(root: &Path, progress: &Progress, archive: bool) -> Result<PathBuf> {
     file.persist(&path)?;
     Ok(path)
 }
-pub fn detect(video: &Path, root: &Path, p: &Progress, requested: Option<u8>) -> Result<Cast> {
+pub fn detect(
+    video: &Path,
+    root: &Path,
+    p: &Progress,
+    requested: Option<u8>,
+    choice: crate::diarize::Model,
+) -> Result<Cast> {
     let scratch = tempfile::tempdir()?;
     crate::dubbing::validate_speech_source(video, scratch.path(), &p.cancelled)?;
-    let segmentation = model(root, p, true)?;
-    let embedding = model(root, p, false)?;
+    let segmentation = model(root, p, true, choice)?;
+    let embedding = model(root, p, false, choice)?;
     let samples = speech::extract_audio(video, scratch.path(), p)?;
     p.phase.store(speech::DETECTING, Ordering::Relaxed);
     let turns = p.try_cuda(|| {
-        crate::gpu_speech::speakers(scratch.path(), &segmentation, &embedding, requested, p)
+        crate::gpu_speech::speakers(
+            scratch.path(),
+            &segmentation,
+            &embedding,
+            requested,
+            choice,
+            p,
+        )
     })?;
     let turns = match turns {
         Some(turns) => turns,
@@ -194,6 +220,7 @@ pub fn detect(video: &Path, root: &Path, p: &Progress, requested: Option<u8>) ->
             &embedding,
             &samples,
             requested,
+            choice,
             "cpu",
             |n, total| {
                 p.percent.store(
@@ -211,6 +238,7 @@ pub fn detect(video: &Path, root: &Path, p: &Progress, requested: Option<u8>) ->
         .context("No speakers detected")?
         + 1;
     let mut cast = Cast {
+        model: choice,
         turns,
         count,
         requested,
@@ -360,7 +388,7 @@ mod tests {
             .map(|v| v.parse::<u8>())
             .transpose()?;
         let progress = Progress::new(std::env::var_os("VIE_TEST_CUDA").is_some());
-        let cast = detect(&video, &root, &progress, expected)?;
+        let cast = detect(&video, &root, &progress, expected, Default::default())?;
         assert!(progress.fallback().is_none(), "{:?}", progress.fallback());
         if let Some(n) = expected {
             assert_eq!(cast.count, usize::from(n));

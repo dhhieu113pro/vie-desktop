@@ -3,6 +3,9 @@ use gpui_kit::component::{WindowExt as _, input::Input, progress::Progress};
 
 impl Studio {
     pub(super) fn dub_source_name(&self) -> Option<String> {
+        if let Some(title) = &self.library.title {
+            return Some(title.clone());
+        }
         self.dub_source
             .as_ref()
             .and_then(|path| path.file_name())
@@ -92,11 +95,14 @@ impl Studio {
                                     || self.dub_source.is_none(),
                             )
                             .on_click(cx.listener(|s, _, window, cx| {
+                                if !s.save_video(cx) {
+                                    return;
+                                }
                                 s.reset_dub_player(window, cx);
                                 s.speakers = Default::default();
                                 s.dub_source = None;
                                 s.clear_dub_preview();
-                                s.dub_downloaded_source = None;
+                                s.library.detach();
                                 cx.notify();
                             })),
                     ),
@@ -210,7 +216,7 @@ impl Studio {
             return;
         };
         let root = store.root().to_owned();
-        let downloaded = self.dub_downloaded_source.clone();
+
         let progress = Arc::new(speech::Progress::new(!self.whisper_cpu));
         self.dub_transcribe = Some(progress.clone());
         self.message = None;
@@ -218,10 +224,9 @@ impl Studio {
 
         cx.spawn_in(window, async move |this, cx| {
             let worker_progress = progress.clone();
-            let job = cx.background_executor().spawn(async move {
-                let _downloaded = downloaded;
-                speech::transcribe(&video, &root, &worker_progress)
-            });
+            let job = cx
+                .background_executor()
+                .spawn(async move { speech::transcribe(&video, &root, &worker_progress) });
             let result = job.await;
             let _ = this.update_in(cx, |state, window, cx| {
                 state.dub_transcribe = None;
@@ -246,6 +251,7 @@ impl Studio {
                             state.dub_original_transcript = None;
                             state.dub_reviewed_text = None;
                             state.dub_caption_language = Some(transcript.language.clone());
+                            state.save_video(cx);
                             state.dub_inspector = subtitles_view::DubInspector::Transcript;
                             if state
                                 .selected
@@ -530,8 +536,12 @@ impl Studio {
         };
         let download = Arc::new(dubbing::DownloadProgress::default());
         let cookies = self.dub_douyin_cookies.clone();
-        let import_transcript = self.subtitle_cue_draft.is_none()
-            && self.subtitle_text.read(cx).value().trim().is_empty();
+        let Some(store) = &self.store else { return };
+        let downloads = store.root().join("Dubbing/downloads");
+        let import_transcript = self.library.visible
+            || self.dub_source.is_some()
+            || (self.subtitle_cue_draft.is_none()
+                && self.subtitle_text.read(cx).value().trim().is_empty());
         self.dub_download = Some(download.clone());
         self.message = None;
         window.refresh();
@@ -571,7 +581,13 @@ impl Studio {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    dubbing::download(url, cookies.as_deref(), import_transcript, &task_progress)
+                    dubbing::download(
+                        url,
+                        cookies.as_deref(),
+                        import_transcript,
+                        &task_progress,
+                        &downloads,
+                    )
                 })
                 .await;
             let _ = this.update_in(cx, |state, window, cx| {
@@ -585,10 +601,9 @@ impl Studio {
                 } else {
                     match result {
                         Ok(video) => {
-                            state.reset_dub_player(window, cx);
-                            state.speakers = Default::default();
-                            state.dub_source = Some(video.path);
-                            state.dub_downloaded_source = Some(Arc::new(video.directory));
+                            if !state.open_video(video.path, video.title, window, cx) {
+                                return;
+                            }
                             match video.transcript {
                                 Ok(Some(transcript))
                                     if state.subtitle_cue_draft.is_none()
@@ -624,7 +639,7 @@ impl Studio {
                                 }
                                 _ => {}
                             }
-                            state.load_dub_preview(0, cx);
+                            state.save_video(cx);
                             window.close_dialog(cx);
                         }
                         Err(error) => state.message = Some(format!("{error:#}")),
@@ -721,12 +736,9 @@ impl Studio {
                 ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov")
             })
         {
-            self.reset_dub_player(window, cx);
-            self.speakers = Default::default();
-            self.dub_source = Some(path);
-            self.dub_downloaded_source = None;
-            self.load_dub_preview(0, cx);
-            self.message = None;
+            if !self.open_video(path, String::new(), window, cx) {
+                return;
+            }
             window.close_dialog(cx);
         } else {
             self.message = Some(
@@ -738,7 +750,7 @@ impl Studio {
         cx.notify();
     }
 
-    fn clear_dub_preview(&mut self) {
+    pub(super) fn clear_dub_preview(&mut self) {
         if let Some(cancel) = self.dub_preview_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -754,14 +766,20 @@ impl Studio {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.dub_preview_cancel = Some(cancel.clone());
-        let downloaded_source = self.dub_downloaded_source.clone();
+        let thumbnail = self.thumbnail_path();
+
         cx.spawn(async move |this, cx| {
             let task_cancel = cancel.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let _downloaded_source = downloaded_source;
-                    dubbing::preview(&video, at_ms, &task_cancel)
+                    let frame = dubbing::preview(&video, at_ms, &task_cancel)?;
+                    if let Some(path) = thumbnail
+                        && !path.exists()
+                    {
+                        let _ = std::fs::copy(frame.image(), path);
+                    }
+                    Ok::<_, anyhow::Error>(frame)
                 })
                 .await;
             let _ = this.update(cx, |state, cx| {
@@ -771,6 +789,9 @@ impl Studio {
                     .is_some_and(|active| Arc::ptr_eq(active, &cancel))
                 {
                     state.dub_preview_cancel = None;
+                    if state.library.visible {
+                        state.refresh_cards();
+                    }
                     state.dub_preview = Some(result.map_err(|error| format!("{error:#}")));
                     cx.notify();
                 }

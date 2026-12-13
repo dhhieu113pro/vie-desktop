@@ -130,6 +130,9 @@ fn cit_workspace_smoke() {
                 window.render_frame(app);
                 window.click(("page", page as usize), app);
                 assert!(entity.read(app).page == page, "navigation failed: {slug}");
+                if page == Page::Subtitles {
+                    window.click("video-subtitles", app);
+                }
                 initial_takes = entity.read(app).takes.len();
                 let rect = window.find(control).bounds();
                 assert!(

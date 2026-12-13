@@ -29,7 +29,7 @@ pub struct DownloadProgress {
 }
 
 pub struct DownloadedVideo {
-    pub directory: tempfile::TempDir,
+    pub title: String,
     pub path: PathBuf,
     pub transcript: Result<Option<YoutubeTranscript>>,
 }
@@ -126,8 +126,10 @@ pub fn download(
     douyin_cookies: Option<&Path>,
     import_transcript: bool,
     progress: &DownloadProgress,
+    downloads: &Path,
 ) -> Result<DownloadedVideo> {
-    let directory = tempfile::tempdir()?;
+    fs::create_dir_all(downloads)?;
+    let directory = tempfile::tempdir_in(downloads)?;
     let mut command = downloader();
     let fetch_transcript = import_transcript && is_youtube(&url);
     if fetch_transcript {
@@ -166,6 +168,9 @@ pub fn download(
             "1G",
             "--format",
             "best[ext=mp4]",
+            "--print-to-file",
+            "after_move:%(title)s",
+            "title.txt",
             "--restrict-filenames",
             "--output",
             "%(title).100s [%(id)s].%(ext)s",
@@ -216,8 +221,17 @@ pub fn download(
     } else {
         Ok(None)
     };
+    let title = fs::read_to_string(directory.path().join("title.txt")).unwrap_or_default();
+    // Keep only the MP4, never the downloader's metadata or logs.
+    let saved = tempfile::Builder::new()
+        .prefix("video-")
+        .tempdir_in(downloads)?;
+    let destination = saved.path().join(path.file_name().unwrap());
+    fs::rename(path, &destination)?;
+    let _ = saved.keep();
+    let path = destination;
     Ok(DownloadedVideo {
-        directory,
+        title: title.trim().to_owned(),
         path,
         transcript,
     })

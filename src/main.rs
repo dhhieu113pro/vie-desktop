@@ -23,6 +23,7 @@ mod dictionary;
 mod dictionary_view;
 mod documents;
 mod documents_view;
+mod dub_library;
 mod dub_player;
 mod dub_translation;
 mod dubbing;
@@ -183,7 +184,7 @@ struct Studio {
     dub_download: Option<Arc<dubbing::DownloadProgress>>,
     speakers: speakers::Cast,
     dub_transcribe: Option<Arc<speech::Progress>>,
-    dub_downloaded_source: Option<Arc<tempfile::TempDir>>,
+    library: dub_library::Library,
     dub_preview: Option<Result<dubbing::Preview, String>>,
     dub_preview_cancel: Option<Arc<AtomicBool>>,
     dub_player: dub_player::Player,
@@ -372,6 +373,15 @@ impl Studio {
                 cx.notify();
             }
         }));
+        let library = dub_library::Library::new(window, cx);
+        _subscriptions.push(cx.subscribe_in(
+            &library.query,
+            window,
+            |_, _, _: &InputEvent, _, cx| cx.notify(),
+        ));
+        _subscriptions.push(cx.on_release(|s, cx| {
+            s.save_video(cx);
+        }));
         let mut studio = Self {
             page: Page::Studio,
             english: prefs.english,
@@ -426,7 +436,7 @@ impl Studio {
             dub_download: None,
             speakers: Default::default(),
             dub_transcribe: None,
-            dub_downloaded_source: None,
+            library,
             dub_preview: None,
             dub_preview_cancel: None,
             dub_player,
@@ -1243,6 +1253,9 @@ impl Render for Studio {
                 .into_any_element(),
             Page::Batch => self.batch_page(wide, cx).into_any_element(),
             Page::Dialogue => self.dialogue_page(wide, cx).into_any_element(),
+            Page::Subtitles if self.library.visible => {
+                self.video_grid(viewport, cx).into_any_element()
+            }
             Page::Subtitles => self.subtitle_page(viewport, cx).into_any_element(),
             Page::Documents => self.document_page(wide, cx).into_any_element(),
             Page::Lecture => self.lecture_page(wide, cx).into_any_element(),

@@ -498,12 +498,13 @@ impl Studio {
                     .border_color(border)
                     .child(
                         Button::new("dub-exit")
+                            .disabled(self.video_locked())
                             .ghost()
-                            .label(self.tr("← Trang chính", "← Studio"))
+                            .label(self.tr("← Video", "← Videos"))
                             .on_click(cx.listener(|state, _, window, cx| {
                                 state.audition.stop();
                                 state.stop_dub_player(window);
-                                state.page = Page::Studio;
+                                state.show_videos(cx);
                                 cx.notify();
                             })),
                     )
@@ -538,10 +539,7 @@ impl Studio {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let accent = rgb(0x587cd8);
-        let has_take = self
-            .selected
-            .as_ref()
-            .is_some_and(|take| take.has_subtitles);
+        let has_take = self.has_video_take(cx);
         h_flex()
             .flex_shrink_0()
             .gap_2()
@@ -622,7 +620,11 @@ impl Studio {
                         v_flex().gap_1().children(
                             self.takes
                                 .iter()
-                                .filter(|take| take.has_subtitles)
+                                .filter(|take| {
+                                    take.has_subtitles
+                                        && (self.dub_source.is_none()
+                                            || self.library.takes.contains(&take.id))
+                                })
                                 .enumerate()
                                 .map(|(index, take)| {
                                     let current = take_id == Some(&take.id);
@@ -1145,6 +1147,7 @@ impl Studio {
                 .disabled(self.busy || self.dub_transcribe.is_some() || editing || count == 0 || reviewed)
                 .on_click(cx.listener(|state, _, _, cx| {
                     state.dub_reviewed_text = Some(state.subtitle_text.read(cx).value());
+                    state.save_video(cx);
                     cx.notify();
                 })))
     }
@@ -1276,6 +1279,7 @@ impl Studio {
                             state.dub_reviewed_text =
                                 review.then(|| state.subtitle_text.read(cx).value());
                             state.subtitle_show_source = false;
+                            state.save_video(cx);
                             state.dub_inspector = if review {
                                 DubInspector::Dub
                             } else {
@@ -1390,6 +1394,7 @@ impl Studio {
                             state.dub_caption_language = None;
                             state.dub_reviewed_text = None;
                             state.message = None;
+                            state.save_video(cx);
                         }
                         Ok(Some(_)) => state.message = Some(
                             state
@@ -1477,7 +1482,10 @@ impl Studio {
                         state.playback = None;
                         state.speakers.rendered = Some((take.id.clone(), speaker_ids));
                         state.selected = Some(take.clone());
+                        state.library.takes.insert(0, take.id.clone());
+                        state.library.rendered_text = Some(state.subtitle_text.read(cx).value());
                         state.takes.insert(0, take);
+                        state.save_video(cx);
                         state.refresh_dub_take();
                         state.message =
                             Some(state.tr("Đã lưu WAV và SRT.", "WAV and SRT saved.").into());
@@ -1524,8 +1532,9 @@ impl Studio {
             return;
         };
         let requested = self.speakers.requested;
+        let model = self.speakers.model;
         let root = store.root().to_owned();
-        let downloaded = self.dub_downloaded_source.clone();
+
         let p = Arc::new(speech::Progress::new(!self.speakers_cpu));
         self.dub_transcribe = Some(p.clone());
         self.message = None;
@@ -1536,10 +1545,7 @@ impl Studio {
             let source = video.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let _lease = downloaded;
-                    speakers::detect(&video, &root, &progress, requested)
-                })
+                .spawn(async move { speakers::detect(&video, &root, &progress, requested, model) })
                 .await;
             let _ = this.update(cx, |state, cx| {
                 state.dub_transcribe = None;
@@ -1554,6 +1560,7 @@ impl Studio {
                                 p.device()
                             ));
                             state.speakers = cast;
+                            state.save_video(cx);
                         }
                         Err(error) => state.message = Some(format!("{error:#}")),
                     }
@@ -1577,8 +1584,40 @@ impl Studio {
         let requested = self.speakers.requested;
         let auto = self.tr("Tự động", "Auto");
         let count_label = self.tr("Số người nói", "Speaker count");
+        let owner = studio.clone();
+        let selected = self.speakers.model;
+        let model_label = |m| match m {
+            diarize::Model::CamPlus => "CAM++",
+            diarize::Model::ERes2Net => "ERes2Net",
+        };
+        let model_picker = Button::new("speaker-model")
+            .outline()
+            .dropdown_caret(true)
+            .disabled(disabled)
+            .label(format!(
+                "{} · {}",
+                self.tr("Mô hình", "Model"),
+                model_label(selected)
+            ))
+            .dropdown_menu(move |mut menu, _, _| {
+                for model in [diarize::Model::CamPlus, diarize::Model::ERes2Net] {
+                    let weak = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(model_label(model))
+                            .checked(model == selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.speakers.model = model;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
         let mut panel = v_flex()
             .gap_2()
+            .child(model_picker)
             .child(
                 Button::new("speaker-count")
                     .outline()
@@ -1616,9 +1655,17 @@ impl Studio {
             );
         let cast = &self.speakers;
         if cast.count == 0 {
-            return panel.child(div().text_sm().child(self.tr(
-                "Phân tích trên máy. Lần đầu tải 47 MB.",
-                "Local analysis. First use downloads 47 MB.",
+            let mb = if selected == diarize::Model::CamPlus {
+                35
+            } else {
+                47
+            };
+            return panel.child(div().text_sm().child(format!(
+                "{} {mb} MB.",
+                self.tr(
+                    "Phân tích trên máy. Lần đầu tải",
+                    "Local analysis. First use downloads"
+                )
             )));
         }
         if self.dub_transcribe.is_some() {

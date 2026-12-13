@@ -121,6 +121,9 @@ impl Studio {
                         .child(row)
                         .on_click(cx.listener(move |state, _, _, cx| {
                             state.audition.stop();
+                            if page == Page::Subtitles {
+                                state.show_videos(cx);
+                            }
                             if page == Page::AiProviders {
                                 state.open_ai_providers(cx);
                             } else {

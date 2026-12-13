@@ -13,6 +13,11 @@ fn main() -> Result<()> {
         .context("Missing count")?
         .to_string_lossy()
         .parse::<u8>()?;
+    let model = match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("camplus") => diarize::Model::CamPlus,
+        Some("eres2net") | None => diarize::Model::ERes2Net,
+        _ => anyhow::bail!("Unknown speaker model"),
+    };
     let mut reader = hound::WavReader::open("speech.wav")?;
     let spec = reader.spec();
     ensure!(
@@ -31,6 +36,7 @@ fn main() -> Result<()> {
         &embedding,
         &samples,
         (n != 0).then_some(n),
+        model,
         "cuda",
         |done, total| {
             eprintln!(

@@ -1,12 +1,29 @@
 use anyhow::{Context, Result, ensure};
 use sherpa_onnx::*;
 use std::{collections::HashMap, path::Path};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Model {
+    #[default]
+    CamPlus,
+    ERes2Net,
+}
+
+impl Model {
+    pub fn threshold(self) -> f32 {
+        // Sherpa ignores this distance when a positive cluster count is specified.
+        match self {
+            Self::CamPlus => 0.90,
+            Self::ERes2Net => 0.65,
+        }
+    }
+}
 pub type Turn = (u64, u64, usize);
 pub fn run(
     segmentation: &Path,
     embedding: &Path,
     samples: &[f32],
     requested: Option<u8>,
+    model: Model,
     provider: &str,
     callback: impl FnMut(i32, i32),
 ) -> Result<Vec<Turn>> {
@@ -28,7 +45,7 @@ pub fn run(
         },
         clustering: FastClusteringConfig {
             num_clusters: requested.map_or(-1, i32::from),
-            threshold: 0.65,
+            threshold: model.threshold(),
             ..Default::default()
         },
         min_duration_on: 0.3,

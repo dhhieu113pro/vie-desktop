@@ -150,13 +150,18 @@ pub fn speakers(
     segmentation: &Path,
     embedding: &Path,
     requested: Option<u8>,
+    model: crate::diarize::Model,
     p: &Progress,
 ) -> Result<Vec<Turn>> {
     let mut command = Command::new(worker("cuda/vie-speakers.exe")?);
     command
         .arg(segmentation)
         .arg(embedding)
-        .arg(requested.unwrap_or_default().to_string());
+        .arg(requested.unwrap_or_default().to_string())
+        .arg(match model {
+            crate::diarize::Model::CamPlus => "camplus",
+            crate::diarize::Model::ERes2Net => "eres2net",
+        });
     let log = run(command, dir, p)?;
     let log = log.to_ascii_lowercase();
     ensure!(

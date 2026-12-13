@@ -177,6 +177,13 @@ impl Studio {
             let _ = this.update_in(cx, |state, window, cx| {
                 match text {
                     Ok(text) if target.read(cx).value() == initial => {
+                        if matches!(kind, SourceKind::Subtitles) {
+                            if !state.save_video(cx) {
+                                return;
+                            }
+                            state.reset_video(window, cx);
+                            state.library.visible = false;
+                        }
                         target.update(cx, |input, cx| input.set_value(text, window, cx));
                         state.page = match kind {
                             SourceKind::Text => Page::Studio,

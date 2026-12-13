@@ -217,7 +217,7 @@ pub fn initials(name: &str) -> String {
         .collect()
 }
 
-fn searchable(text: &str) -> String {
+pub fn searchable(text: &str) -> String {
     text.nfd()
         .filter(|c| !is_combining_mark(*c))
         .flat_map(char::to_lowercase)
