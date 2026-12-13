@@ -16,7 +16,9 @@ use std::{
 #[derive(Default)]
 pub struct Cast {
     pub turns: Vec<(u64, u64, usize)>,
-    pub voices: HashMap<usize, &'static str>,
+    pub suggestions: Vec<crate::voice_match::Suggestion>,
+    // No entry means automatic. An explicit None selects the global voice.
+    pub voices: HashMap<(usize, Engine), Option<&'static str>>,
     pub assignments: HashMap<(u64, u64), usize>,
     pub count: usize,
     pub requested: Option<u8>,
@@ -99,7 +101,12 @@ impl Cast {
             voice_catalog::visible(engine, language, voice_catalog::VoiceFilter::All, "");
         cues.iter()
             .map(|cue| {
-                let voice = *self.voices.get(&self.speaker(cue)?)?;
+                let id = self.speaker(cue)?;
+                let voice = match self.voices.get(&(id, engine)) {
+                    Some(choice) => (*choice)?,
+                    None if engine == Engine::Turbo => self.suggestions.get(id)?.row.voice.id,
+                    None => return None,
+                };
                 available
                     .iter()
                     .any(|r| r.voice.id == voice)
@@ -231,6 +238,8 @@ pub fn detect(video: &Path, root: &Path, p: &Progress, requested: Option<u8>) ->
     }
     cast.count = ids.len();
     ensure!(cast.count > 0, "No speakers detected");
+    cast.suggestions = crate::voice_match::suggest(&samples, &cast.turns, cast.count);
+    p.check()?;
     Ok(cast)
 }
 
@@ -262,6 +271,37 @@ mod tests {
     }
 
     #[test]
+    fn automatic_turbo_voice_respects_overrides_and_engine_switches() {
+        let mut cast = Cast {
+            count: 1,
+            turns: vec![(0, 1000, 0)],
+            ..Default::default()
+        };
+        cast.suggestions = crate::voice_match::suggest(&[], &cast.turns, 1);
+        let cues = [Cue {
+            start_ms: 0,
+            end_ms: 1000,
+            text: "Test".into(),
+        }];
+        let key = (0, Engine::Turbo);
+        let expected = cast.suggestions[0].row.voice.id.to_owned();
+        assert_eq!(
+            cast.plan(&cues, Engine::Turbo, "vi"),
+            [Some(expected.clone())]
+        );
+        assert_eq!(cast.plan(&cues, Engine::Kokoro, "en-us"), [None]);
+        cast.voices.insert(key, Some("mai_anh"));
+        assert_eq!(
+            cast.plan(&cues, Engine::Turbo, "vi"),
+            [Some("mai_anh".into())]
+        );
+        cast.voices.insert(key, None);
+        assert_eq!(cast.plan(&cues, Engine::Turbo, "vi"), [None]);
+        cast.voices.remove(&key);
+        assert_eq!(cast.plan(&cues, Engine::Turbo, "vi"), [Some(expected)]);
+    }
+
+    #[test]
     fn uses_total_overlap_and_preserves_user_choice() {
         let mut c = Cast {
             turns: vec![(0, 300, 0), (300, 700, 1), (700, 1000, 0)],
@@ -282,6 +322,57 @@ mod tests {
         assert_eq!(c.speaker(&cue), None);
     }
     #[test]
+    #[ignore = "Requires turns.json from real_speakers and installed Turbo"]
+    fn real_turbo_presets() -> Result<()> {
+        let root = PathBuf::from(std::env::var("VIE_WHISPER_TEST_DATA")?);
+        let video = PathBuf::from(std::env::var("VIE_WHISPER_TEST_VIDEO")?);
+        let scratch = tempfile::tempdir()?;
+        let samples = speech::extract_audio(&video, scratch.path(), &Progress::default())?;
+        let turns: Vec<(u64, u64, usize)> =
+            serde_json::from_slice(&fs::read(root.join("turns.json"))?)?;
+        let count = turns.iter().map(|t| t.2).max().context("No speakers")? + 1;
+        let suggestions = crate::voice_match::suggest(&samples, &turns, count);
+        let cast = Cast {
+            turns,
+            count,
+            suggestions,
+            ..Default::default()
+        };
+        let mut backend = crate::backend::Backend::from_env()?;
+        for id in 0..count {
+            let &(start_ms, end_ms, _) = cast
+                .turns
+                .iter()
+                .find(|t| t.2 == id)
+                .context("Missing speaker")?;
+            let cue = Cue {
+                start_ms,
+                end_ms,
+                text: "Xin chào, đây là giọng đọc được chọn cho nhân vật này.".into(),
+            };
+            let voice = cast.plan(std::slice::from_ref(&cue), Engine::Turbo, "vi")[0]
+                .clone()
+                .context("No preset")?;
+            let audio = backend.synthesize(crate::backend::Request {
+                engine: Engine::Turbo,
+                language: Some("vi".into()),
+                speed: 1.,
+                voice: voice.clone(),
+                text: cue.text,
+            })?;
+            ensure!(audio.duration_seconds > 0., "Empty sample");
+            println!(
+                "Speaker {}: {} ({:.1}s)",
+                id + 1,
+                voice,
+                audio.duration_seconds
+            );
+            fs::write(root.join(format!("turbo-{}.wav", id + 1)), audio.wav)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Requires local video and model download"]
     fn real_speakers() -> Result<()> {
         let root = PathBuf::from(std::env::var("VIE_WHISPER_TEST_DATA")?);
@@ -295,6 +386,15 @@ mod tests {
             assert_eq!(cast.count, usize::from(n));
         }
         println!("{} speakers, {} turns", cast.count, cast.turns.len());
+        for (i, s) in cast.suggestions.iter().enumerate() {
+            println!(
+                "Speaker {}: {} {:?} {:?} Hz",
+                i + 1,
+                s.row.voice.label,
+                s.row.gender,
+                s.pitch_hz
+            );
+        }
         fs::write(root.join("turns.json"), serde_json::to_vec(&cast.turns)?)?;
         Ok(())
     }

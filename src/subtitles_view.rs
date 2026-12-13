@@ -1703,13 +1703,35 @@ impl Studio {
                 continue;
             };
             let studio = cx.entity().downgrade();
-            let mut options = vec![(None, default)];
-            options.extend(choices.iter().map(|r| (Some(r.voice.id), r.voice.label)));
-            let selected = cast.voices.get(&id).copied();
+            let engine = self.engine;
+            let mut options = Vec::new();
+            if engine == Engine::Turbo
+                && let Some(suggestion) = cast.suggestions.get(id)
+            {
+                let auto = self.tr("Tự động", "Auto");
+                let row = suggestion.row;
+                let gender = row
+                    .gender
+                    .map(|g| format!(" · {}", g.label(self.english)))
+                    .unwrap_or_default();
+                options.push((None, format!("{auto} · {}{gender}", row.voice.label)));
+            }
+            options.push((Some(None), default.to_owned()));
+            options.extend(
+                choices
+                    .iter()
+                    .map(|r| (Some(Some(r.voice.id)), r.voice.label.to_owned())),
+            );
+            let selected = cast
+                .voices
+                .get(&(id, engine))
+                .copied()
+                .or_else(|| (engine != Engine::Turbo).then_some(None));
             let label = options
                 .iter()
                 .find(|r| r.0 == selected)
-                .map_or(default, |r| r.1);
+                .map(|r| r.1.clone())
+                .unwrap_or_else(|| default.to_owned());
             let preview = ids
                 .iter()
                 .enumerate()
@@ -1791,12 +1813,28 @@ impl Studio {
                     )
                     .child(
                         Button::new(("speaker-voice", id))
+                            .when(engine == Engine::Turbo && selected.is_none(), |button| {
+                                let hint = cast.suggestions.get(id).and_then(|s| s.pitch_hz);
+                                let label = match hint {
+                                    Some(hz) if !(156..190).contains(&hz) => format!(
+                                        "{} {hz} Hz",
+                                        self.tr("Cao độ ước tính", "Estimated pitch")
+                                    ),
+                                    _ => self
+                                        .tr(
+                                            "Chưa rõ cao độ. Chọn một giọng có sẵn.",
+                                            "Pitch unclear. Using an available preset.",
+                                        )
+                                        .to_owned(),
+                                };
+                                button.tooltip(label)
+                            })
                             .outline()
                             .label(label)
                             .disabled(disabled)
                             .dropdown_caret(true)
                             .dropdown_menu(move |mut menu, _, _| {
-                                for &(voice, name) in &options {
+                                for (voice, name) in options.iter().cloned() {
                                     let owner = studio.clone();
                                     menu = menu.item(
                                         PopupMenuItem::new(name)
@@ -1804,9 +1842,9 @@ impl Studio {
                                             .on_click(move |_, _, cx| {
                                                 let _ = owner.update(cx, |s, cx| {
                                                     if let Some(v) = voice {
-                                                        s.speakers.voices.insert(id, v);
+                                                        s.speakers.voices.insert((id, engine), v);
                                                     } else {
-                                                        s.speakers.voices.remove(&id);
+                                                        s.speakers.voices.remove(&(id, engine));
                                                     }
                                                     cx.notify()
                                                 });

@@ -73,7 +73,7 @@ impl VoiceStyle {
 pub struct VoiceRow {
     pub voice: &'static Voice,
     pub name: &'static str,
-    gender: Option<VoiceFilter>,
+    pub gender: Option<VoiceFilter>,
     accent: Option<Accent>,
     style: Option<VoiceStyle>,
     pub fixed_language: Option<&'static str>,

@@ -46,6 +46,7 @@ mod ui_smoke;
 #[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
 mod user_journey;
 mod voice_catalog;
+mod voice_match;
 mod workspace;
 
 use std::{
