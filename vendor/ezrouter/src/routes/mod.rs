@@ -1,0 +1,10 @@
+pub mod admin;
+pub mod chat;
+pub mod embeddings;
+pub mod health;
+pub mod images;
+pub mod messages;
+pub mod models;
+pub mod responses;
+pub mod responses_compat;
+pub mod ui;

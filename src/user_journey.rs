@@ -73,6 +73,25 @@ impl Journey {
         assert!(self.app.read(|cx| self.studio.read(cx).page == page));
     }
 
+    fn select_menu_item(&mut self, trigger: &'static str, index: usize, label: &str) {
+        self.click(trigger);
+        self.app
+            .update_window(self.window, |_, window, app| {
+                window.render_frame(app);
+                let mut menu = window.within("popup-menu");
+                assert!(menu.try_find_by_label(label).is_some());
+                menu.click(index, app);
+            })
+            .unwrap();
+        self.app.run_until_parked();
+    }
+
+    fn select_engine(&mut self, engine: Engine) {
+        let index = Engine::ALL.iter().position(|&item| item == engine).unwrap();
+        self.select_menu_item("toggle-engine", index, engine.label());
+        assert!(self.read(|s, _| s.engine == engine && !s.engine_picker_open));
+    }
+
     fn text<T: 'static>(&mut self, input: impl FnOnce(&Studio) -> &Entity<T>, value: &str) {
         let id = self.app.read(|cx| input(self.studio.read(cx)).entity_id());
         self.app
@@ -181,8 +200,8 @@ fn offline_user_journey() {
     let mut j = Journey::start();
 
     j.visit(Page::Setup);
-    j.click(("settings-language", 1usize));
-    j.click(("settings-theme", 2usize));
+    j.select_menu_item("settings-language", 1, "English");
+    j.select_menu_item("settings-theme", 2, "Dark");
     assert!(Preferences::read(&data).english);
     assert_eq!(Preferences::read(&data).appearance, Appearance::Dark);
     println!("01 SETUP: locale and appearance saved on first run");
@@ -206,15 +225,12 @@ fn offline_user_journey() {
     assert_eq!(j.read(|s, _| s.voice), "minh_quan_pro");
     j.click("faster");
     assert_eq!(j.read(|s, _| s.speed), 100, "Turbo uses fixed speed");
-    j.click("toggle-engine");
-    j.click(("engine", 1usize));
-    assert!(j.read(|s, _| s.engine == Engine::Kokoro));
+    j.select_engine(Engine::Kokoro);
     j.click("faster");
     assert!(j.read(|s, _| s.speed) > 100);
     j.click("normal-speed");
     assert_eq!(j.read(|s, _| s.speed), 100);
-    j.click("toggle-engine");
-    j.click(("engine", 0usize));
+    j.select_engine(Engine::Turbo);
     j.generate("generate", 1);
     let studio_take = j.read(|s, _| s.selected.as_ref().unwrap().id.clone());
     let wav = dir.join("studio.wav");
@@ -328,6 +344,7 @@ fn offline_user_journey() {
     println!("05 DIALOGUE: typed a script, added a speaker, generated and saved joined audio");
 
     j.visit(Page::Subtitles);
+    j.click("dub-import-video");
     j.open("choose-dub-source", Some(&video));
     j.open("open-srt", Some(&caption));
     j.until(
@@ -519,7 +536,7 @@ fn offline_custom_voice_journey() {
     assert_eq!(std::env::var("ORT_DISABLE_TELEMETRY").as_deref(), Ok("1"));
     let mut j = Journey::open_instance(false);
     j.visit(Page::Setup);
-    j.click(("settings-language", 1usize));
+    j.select_menu_item("settings-language", 1, "English");
     j.visit(Page::Clone);
     j.open("clone-reference", None);
     assert!(j.read(|s, _| s.clone_source.is_none()));

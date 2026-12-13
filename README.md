@@ -35,8 +35,8 @@ See the [Microsoft Store build and validation guide](docs/windows-msix.md) to cr
 Building requires Rust 1.100 or newer, Git access to the public `dhhieu113pro/vie` repo, and the [GPUI Kit platform prerequisites](https://github.com/longbridge/gpui-kit/tree/57db94a3eaa74709237dfb37c61e764759b1906e). The desktop client also needs SoXR and a working audio output device.
 
 - **Linux:** install `build-essential`, `cmake`, `pkg-config`, `libclang-dev`, `libsoxr-dev`, `libasound2-dev`, `libfontconfig-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libx11-dev`, `libxcb1-dev`, and `libwayland-dev`. Run in a local desktop session with working graphics and audio.
-- **macOS:** install Xcode command-line tools, CMake, pkg-config and SoXR (`brew install cmake pkg-config libsoxr`).
-- **Windows:** use a Visual Studio Build Tools MSVC environment. Follow the core desktop setup for the matching Windows target and use its `SOXR_INSTALL_DIR`. The Cargo manifest applies the upstream Vie patch for MSVC SoXR discovery.
+- **macOS:** install Xcode command-line tools, CMake, LLVM, pkg-config and SoXR (`brew install cmake llvm pkg-config libsoxr`). Set `LIBCLANG_PATH` to the LLVM library directory if bindgen cannot find it.
+- **Windows:** use a Visual Studio Build Tools MSVC environment. Follow the core desktop setup for the matching Windows target and use its `SOXR_INSTALL_DIR`. The Cargo manifest applies the upstream Vie patch for MSVC SoXR discovery. Install CMake and point `LIBCLANG_PATH` at the directory containing `libclang.dll` for the embedded Whisper build.
 
 Use the pinned [Vie integration guide](https://github.com/dhhieu113pro/vie/blob/bbf703220a45a8e71b1c41dd9d42351371b18640/docs/integrating.md#build-native-runtime-files) to prepare ONNX Runtime and G2P. After runtime setup, **Setup → Download and install** can install official checksummed model/voice packs directly into Vie’s app data folder. Vie also accepts a manual model directory via `VIE_MODELS_DIR`; unset it before launching to use app-managed packs. For manual installation, use the model setup scripts **in that Vie checkout**, not in this desktop repo. For example, on Linux x64:
 
@@ -63,7 +63,7 @@ For **Compose → Export MP4** or **Lecture → Export lecture MP4**, install FF
 
 Select any completed take and choose **Export MP3** to save a compressed copy using the installed FFmpeg `libmp3lame` encoder. The original WAV and its history entry are unchanged. Choose a new MP3 filename.
 
-For **Subtitles → Video dubbing**, generate a take from SRT/WebVTT (or select an existing subtitle take in History), then choose your source MP4/MOV and a new MP4 filename. Install FFmpeg and ffprobe on PATH. The export replaces the original audio, retains the source picture through the end, and holds the last frame if the narration runs longer. Audio/video and adjusted captions are fully local. Files over 4 GiB or 30 minutes, direct URL imports, transcription, and translation are not supported by this workflow.
+In **Subtitles & dub**, import an MP4 or MOV and open **Video** or **Transcript → Transcribe (Whisper)** to create timed cues from its audio. The first transcription downloads a verified multilingual Whisper model (190 MB). Subsequent transcriptions run locally on the CPU and reuse the model. YouTube imports use their existing captions when available. You can also import SRT/WebVTT. Translate, review, and generate a take, then export MP4 to combine the source picture, dubbed audio, and selectable captions. Install FFmpeg and ffprobe on PATH. Transcription supports videos up to 30 minutes and 4 GiB.
 
 ### macOS media exports
 

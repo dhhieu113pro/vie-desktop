@@ -309,6 +309,7 @@ fn render_audition(
 }
 
 enum WorkerMessage {
+    ComputeDevice(bool, oneshot::Sender<Result<()>>),
     SlideVideo(Box<SlideVideoJob>),
     Generate(Job),
     ReadSection(Request, oneshot::Sender<Result<ReaderTake>>),
@@ -417,6 +418,15 @@ impl StudioWorker {
                 while let Ok(message) = rx.recv() {
                     let job = match message {
                         WorkerMessage::Generate(job) => job,
+                        WorkerMessage::ComputeDevice(cuda, response) => {
+                            let outcome = crate::backend::select_cuda(cuda).map(|changed| {
+                                if changed {
+                                    backend = None;
+                                }
+                            });
+                            let _ = response.send(outcome);
+                            continue;
+                        }
                         WorkerMessage::ReadSection(request, response) => {
                             let result = TakeStore::open().and_then(|store| {
                                 read_section(
@@ -587,6 +597,14 @@ impl StudioWorker {
         let (result, receiver) = oneshot::channel();
         self.0
             .send(WorkerMessage::ReadSection(request, result))
+            .map_err(|_| anyhow!("The synthesis worker stopped"))?;
+        Ok(receiver)
+    }
+
+    pub fn compute_device(&self, cuda: bool) -> Result<oneshot::Receiver<Result<()>>> {
+        let (response, receiver) = oneshot::channel();
+        self.0
+            .send(WorkerMessage::ComputeDevice(cuda, response))
             .map_err(|_| anyhow!("The synthesis worker stopped"))?;
         Ok(receiver)
     }

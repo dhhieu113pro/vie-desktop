@@ -1,53 +1,668 @@
 use super::*;
+use gpui_kit::component::{WindowExt as _, input::Input, progress::Progress};
 
 impl Studio {
-    pub(super) fn video_source_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let name = self
-            .dub_source
+    pub(super) fn dub_source_name(&self) -> Option<String> {
+        self.dub_source
             .as_ref()
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| {
-                self.tr(
-                    "Không có video. Bạn vẫn có thể xuất âm thanh.",
-                    "No video selected. You can still export audio.",
-                )
-                .into()
-            });
+    }
+
+    pub(super) fn dub_video_preview(&self) -> impl IntoElement + use<> {
+        let mut preview = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size_full()
+            .bg(rgb(0x111520))
+            .text_color(rgb(0xf5f5f5));
+        if let Some(frame) = &self.dub_player.frame {
+            return preview.child(
+                img(frame.clone())
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        preview = match self.dub_preview.as_ref() {
+            Some(Ok(frame)) => preview.child(
+                img(frame.image())
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
+            Some(Err(error)) => preview.child(div().p_4().text_sm().child(error.clone())),
+            None if self.dub_preview_cancel.is_some() => {
+                preview.child(self.tr("Đang tải khung hình…", "Loading video frame…"))
+            }
+            None => preview.child(self.tr("Chọn video nguồn", "Choose a source video")),
+        };
+        preview
+    }
+
+    pub(super) fn video_source_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let name = self.dub_source_name().unwrap_or_else(|| {
+            self.tr(
+                "Không có video. Bạn vẫn có thể xuất âm thanh.",
+                "No video selected. You can still export audio.",
+            )
+            .into()
+        });
         v_flex()
             .gap_2()
             .child(
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(name),
+                    .child(match self.dub_preview.as_ref() {
+                        Some(Ok(frame)) => {
+                            format!("{name} · {}", subtitles::stamp(frame.duration_ms))
+                        }
+                        _ => name,
+                    }),
             )
             .child(
                 h_flex()
                     .gap_2()
                     .flex_wrap()
                     .child(
-                        Button::new("choose-dub-source")
+                        Button::new("dub-inspector-import-video")
                             .outline()
-                            .disabled(self.busy || self.dub_choosing)
-                            .label(self.tr("Chọn MP4/MOV…", "Choose MP4/MOV…"))
-                            .on_click(cx.listener(|s, _, _, cx| s.choose_dub_source(cx))),
+                            .disabled(
+                                self.busy
+                                    || self.dub_choosing
+                                    || self.dub_download.is_some()
+                                    || self.dub_transcribe.is_some(),
+                            )
+                            .label(self.tr("Nhập video nguồn…", "Import source video…"))
+                            .on_click(
+                                cx.listener(|s, _, window, cx| s.open_dub_import(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("clear-dub-source")
                             .ghost()
                             .label(self.tr("Bỏ video", "Clear video"))
-                            .disabled(self.busy || self.dub_choosing || self.dub_source.is_none())
-                            .on_click(cx.listener(|s, _, _, cx| {
+                            .disabled(
+                                self.busy
+                                    || self.dub_choosing
+                                    || self.dub_download.is_some()
+                                    || self.dub_transcribe.is_some()
+                                    || self.dub_source.is_none(),
+                            )
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                s.reset_dub_player(window, cx);
                                 s.dub_source = None;
+                                s.clear_dub_preview();
+                                s.dub_downloaded_source = None;
                                 cx.notify();
                             })),
                     ),
             )
+            .child(self.whisper_button(cx))
     }
 
-    fn choose_dub_source(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.dub_choosing {
+    pub(super) fn whisper_button(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let has_video = self.dub_source.is_some();
+        let has_cues = !self.subtitle_text.read(cx).value().trim().is_empty();
+        v_flex()
+            .gap_2()
+            .child(
+                Button::new("dub-transcribe")
+                    .outline()
+                    .label(self.tr("Tạo phụ đề (Whisper)", "Transcribe (Whisper)"))
+                    .disabled(
+                        self.busy
+                            || !has_video
+                            || has_cues
+                            || self.store.is_none()
+                            || self.dub_choosing
+                            || self.dub_download.is_some()
+                            || self.dub_transcribe.is_some()
+                            || self.subtitle_cue_draft.is_some(),
+                    )
+                    .on_click(cx.listener(|state, _, window, cx| state.transcribe_dub(window, cx))),
+            )
+            .when(has_video && has_cues, |panel| {
+                panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.tr(
+                            "Xóa nội dung phụ đề hiện tại để tạo phụ đề bằng Whisper.",
+                            "Clear the current subtitles to transcribe with Whisper.",
+                        )),
+                )
+            })
+    }
+
+    pub(super) fn whisper_progress(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        self.dub_transcribe.as_ref().map(|progress| {
+            let label = if progress.cancelled.load(Ordering::Relaxed) {
+                self.tr("Đang hủy…", "Cancelling…")
+            } else {
+                match progress.phase.load(Ordering::Relaxed) {
+                    speech::TRANSFERRING => {
+                        self.tr("Đang tải mô hình Whisper…", "Downloading Whisper model…")
+                    }
+                    speech::EXTRACTING => self.tr("Đang chuẩn bị âm thanh…", "Preparing audio…"),
+                    speech::TRANSCRIBING => self.tr("Đang tạo phụ đề…", "Transcribing…"),
+                    _ => self.tr(
+                        "Đang kiểm tra video và mô hình…",
+                        "Checking the video and model…",
+                    ),
+                }
+            };
+            let percent = progress.percent();
+            v_flex()
+                .gap_2()
+                .child(div().text_sm().child(
+                    percent.map_or_else(|| label.to_owned(), |value| format!("{label} {value}%")),
+                ))
+                .children(percent.map(|value| {
+                    Progress::new("whisper-progress")
+                        .value(f32::from(value))
+                        .accessibility_label(self.tr("Tiến độ Whisper", "Whisper progress"))
+                }))
+                .child(
+                    Button::new("whisper-cancel")
+                        .outline()
+                        .label(self.tr("Hủy tạo phụ đề", "Cancel transcription"))
+                        .disabled(progress.cancelled.load(Ordering::Relaxed))
+                        .on_click(cx.listener(|state, _, _, cx| {
+                            if let Some(progress) = &state.dub_transcribe {
+                                progress.cancelled.store(true, Ordering::Relaxed);
+                                cx.notify();
+                            }
+                        })),
+                )
+        })
+    }
+
+    fn transcribe_dub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+            || self.subtitle_cue_draft.is_some()
+            || !self.subtitle_text.read(cx).value().trim().is_empty()
+        {
+            return;
+        }
+        let (Some(video), Some(store)) = (self.dub_source.clone(), self.store.as_ref()) else {
+            return;
+        };
+        let root = store.root().to_owned();
+        let downloaded = self.dub_downloaded_source.clone();
+        let progress = Arc::new(speech::Progress::default());
+        self.dub_transcribe = Some(progress.clone());
+        self.message = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let worker_progress = progress.clone();
+            let job = cx.background_executor().spawn(async move {
+                let _downloaded = downloaded;
+                speech::transcribe(&video, &root, &worker_progress)
+            });
+            let result = job.await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                state.dub_transcribe = None;
+                if progress.cancelled.load(Ordering::Relaxed) {
+                    state.message = Some(
+                        state
+                            .tr("Đã hủy tạo phụ đề.", "Transcription cancelled.")
+                            .into(),
+                    );
+                } else {
+                    match result {
+                        Ok(transcript)
+                            if state.subtitle_cue_draft.is_none()
+                                && state.subtitle_text.read(cx).value().trim().is_empty() =>
+                        {
+                            let count = transcript.cues.len();
+                            let text = subtitles::srt(&transcript.cues);
+                            state
+                                .subtitle_text
+                                .update(cx, |input, cx| input.set_value(text, window, cx));
+                            state.subtitle_show_source = false;
+                            state.dub_original_transcript = None;
+                            state.dub_reviewed_text = None;
+                            state.dub_caption_language = Some(transcript.language.clone());
+                            state.dub_inspector = subtitles_view::DubInspector::Transcript;
+                            if state
+                                .selected
+                                .as_ref()
+                                .is_some_and(|take| take.has_subtitles)
+                            {
+                                state.stop_dub_player(window);
+                                state.playback = None;
+                                state.selected = None;
+                                state.refresh_dub_take();
+                            }
+                            state.message = Some(format!(
+                                "{} {count} · {}",
+                                state.tr("Số câu do Whisper tạo:", "Whisper cues generated:"),
+                                transcript.language,
+                            ));
+                        }
+                        Ok(_) => {
+                            state.message = Some(
+                                state
+                                    .tr(
+                                        "Phụ đề đã thay đổi trong khi Whisper đang chạy.",
+                                        "The subtitles changed while Whisper was running.",
+                                    )
+                                    .into(),
+                            )
+                        }
+                        Err(error) => state.message = Some(format!("{error:#}")),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                if !this
+                    .update(cx, |state, cx| {
+                        if state.dub_transcribe.is_none() {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn open_dub_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+        {
+            return;
+        }
+        self.message = None;
+        let studio = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(studio) = studio.upgrade() else {
+                return dialog;
+            };
+            studio.update(cx, |state, cx| {
+                let pending = state.dub_choosing
+                    || state.dub_download.is_some()
+                    || state.dub_transcribe.is_some();
+                dialog
+                    .title(state.tr("Nhập video", "Import video"))
+                    .width(px(480.))
+                    .overlay_closable(!pending)
+                    .keyboard(!pending)
+                    .close_button(!pending)
+                    .child(state.dub_import_form(cx))
+            })
+        });
+    }
+
+    fn dub_import_form(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let pending = self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some();
+        let border = cx.theme().border;
+        let muted = cx.theme().muted;
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .id("dub-video-drop-zone")
+                    .items_center()
+                    .gap_2()
+                    .p_4()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .when(!pending, |zone| {
+                        zone.drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(muted))
+                            .on_drop(cx.listener(|state, paths: &ExternalPaths, window, cx| {
+                                if state.busy
+                                    || state.dub_choosing
+                                    || state.dub_download.is_some()
+                                    || state.dub_transcribe.is_some()
+                                {
+                                    return;
+                                }
+                                match paths.paths() {
+                                    [path] => state.use_local_dub_source(path.clone(), window, cx),
+                                    _ => {
+                                        state.message = Some(
+                                            state
+                                                .tr(
+                                                    "Hãy thả một tệp video.",
+                                                    "Drop one video file.",
+                                                )
+                                                .into(),
+                                        );
+                                        window.refresh();
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                    })
+                    .child(div().font_semibold().child(self.tr(
+                        "Thả video MP4 hoặc MOV vào đây",
+                        "Drop an MP4 or MOV video here",
+                    )))
+                    .child(
+                        Button::new("choose-dub-source")
+                            .outline()
+                            .label(self.tr("Chọn tệp…", "Browse files…"))
+                            .disabled(pending)
+                            .on_click(cx.listener(|state, _, window, cx| {
+                                state.choose_dub_source(window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(self.tr("Liên kết YouTube hoặc Douyin", "YouTube or Douyin link")),
+            )
+            .child(Input::new(&self.dub_link).disabled(
+                self.busy
+                    || self.dub_choosing
+                    || self.dub_download.is_some()
+                    || self.dub_transcribe.is_some(),
+            ))
+            .child(
+                Button::new("dub-cookies")
+                    .ghost()
+                    .label(if self.dub_douyin_cookies.is_some() {
+                        self.tr("Bỏ tệp cookie Douyin", "Clear Douyin cookies file")
+                    } else {
+                        self.tr(
+                            "Tệp cookie Douyin (tùy chọn)…",
+                            "Douyin cookies file (optional)…",
+                        )
+                    })
+                    .disabled(
+                        self.busy
+                            || self.dub_choosing
+                            || self.dub_download.is_some()
+                            || self.dub_transcribe.is_some(),
+                    )
+                    .on_click(cx.listener(|state, _, window, cx| {
+                        if state.dub_douyin_cookies.take().is_some() {
+                            window.refresh();
+                            cx.notify();
+                        } else {
+                            state.choose_dub_cookies(window, cx);
+                        }
+                    })),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("dub-download-link")
+                            .primary()
+                            .label(
+                                if self.dub_download.is_some() || self.dub_transcribe.is_some() {
+                                    self.tr("Đang tải video…", "Downloading video…")
+                                } else {
+                                    self.tr("Tải YouTube / Douyin", "Download YouTube / Douyin")
+                                },
+                            )
+                            .disabled(
+                                self.busy
+                                    || self.dub_choosing
+                                    || self.dub_download.is_some()
+                                    || self.dub_transcribe.is_some(),
+                            )
+                            .on_click(cx.listener(|state, _, window, cx| {
+                                state.download_dub_source(window, cx)
+                            })),
+                    )
+                    .children(self.dub_download.as_ref().map(|download| {
+                        Button::new("dub-download-cancel")
+                            .ghost()
+                            .label(self.tr("Hủy tải", "Cancel download"))
+                            .disabled(download.cancelled.load(Ordering::Relaxed))
+                            .on_click(cx.listener(|state, _, window, cx| {
+                                if let Some(download) = &state.dub_download {
+                                    download.cancelled.store(true, Ordering::Relaxed);
+                                    window.refresh();
+                                    cx.notify();
+                                }
+                            }))
+                    })),
+            )
+            .children(self.dub_download.as_ref().map(|download| {
+                let percent = download.percent();
+                let cancelled = download.cancelled.load(Ordering::Relaxed);
+                let loading_transcript = download.loading_transcript.load(Ordering::Relaxed);
+                let label = if cancelled {
+                    self.tr("Đang hủy…", "Cancelling…")
+                } else if loading_transcript {
+                    self.tr("Đang lấy phụ đề YouTube…", "Fetching YouTube transcript…")
+                } else if percent == Some(100) {
+                    self.tr("Đang hoàn tất…", "Finishing…")
+                } else if percent.is_some() {
+                    self.tr("Đang tải video…", "Downloading video…")
+                } else {
+                    self.tr("Đang kết nối…", "Connecting…")
+                };
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .text_sm()
+                            .child(label)
+                            .children(percent.map(|percent| format!("{percent}%"))),
+                    )
+                    .child(
+                        Progress::new("dub-download-progress")
+                            .accessibility_label(
+                                self.tr("Tiến độ tải video", "Video download progress"),
+                            )
+                            .loading(percent.is_none() && !cancelled)
+                            .value(f32::from(percent.unwrap_or_default())),
+                    )
+            }))
+            .children(
+                self.message
+                    .as_ref()
+                    .map(|message| div().text_sm().child(message.clone())),
+            )
+    }
+
+    fn download_dub_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+        {
+            return;
+        }
+        let url = match dubbing::video_link(&self.dub_link.read(cx).value()) {
+            Ok(url) => url,
+            Err(error) => {
+                self.message = Some(format!("{error:#}"));
+                window.refresh();
+                cx.notify();
+                return;
+            }
+        };
+        let download = Arc::new(dubbing::DownloadProgress::default());
+        let cookies = self.dub_douyin_cookies.clone();
+        let import_transcript = self.subtitle_cue_draft.is_none()
+            && self.subtitle_text.read(cx).value().trim().is_empty();
+        self.dub_download = Some(download.clone());
+        self.message = None;
+        window.refresh();
+        cx.notify();
+        let watched = download.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut displayed = (None, false);
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let current = (
+                    watched.percent(),
+                    watched.loading_transcript.load(Ordering::Relaxed),
+                );
+                let active = this
+                    .update_in(cx, |state, window, _| {
+                        let active = state
+                            .dub_download
+                            .as_ref()
+                            .is_some_and(|job| Arc::ptr_eq(job, &watched));
+                        if active && displayed != current {
+                            window.refresh();
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+                displayed = current;
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let task_progress = download.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    dubbing::download(url, cookies.as_deref(), import_transcript, &task_progress)
+                })
+                .await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                state.dub_download = None;
+                if download.cancelled.load(Ordering::Relaxed) {
+                    state.message = Some(
+                        state
+                            .tr("Đã hủy tải video.", "Video download cancelled.")
+                            .into(),
+                    );
+                } else {
+                    match result {
+                        Ok(video) => {
+                            state.reset_dub_player(window, cx);
+                            state.dub_source = Some(video.path);
+                            state.dub_downloaded_source = Some(Arc::new(video.directory));
+                            match video.transcript {
+                                Ok(Some(transcript))
+                                    if state.subtitle_cue_draft.is_none()
+                                        && state
+                                            .subtitle_text
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .is_empty() =>
+                                {
+                                    let text = subtitles::srt(&transcript.cues);
+                                    state
+                                        .subtitle_text
+                                        .update(cx, |input, cx| input.set_value(text, window, cx));
+                                    state.subtitle_show_source = false;
+                                    state.dub_inspector = subtitles_view::DubInspector::Transcript;
+                                    state.dub_caption_language = Some(transcript.language);
+                                    state.message = Some(format!(
+                                        "{} {}",
+                                        state.tr(
+                                            "Đã nhập số câu từ YouTube:",
+                                            "YouTube transcript cues imported:"
+                                        ),
+                                        transcript.cues.len()
+                                    ));
+                                }
+                                Err(error) => {
+                                    let notice = state.tr(
+                                        "Đã nhập video. Không lấy được phụ đề YouTube.",
+                                        "Video imported. Could not fetch the YouTube transcript.",
+                                    );
+                                    state.message = Some(format!("{notice} {error:#}"));
+                                }
+                                _ => {}
+                            }
+                            state.load_dub_preview(0, cx);
+                            window.close_dialog(cx);
+                        }
+                        Err(error) => state.message = Some(format!("{error:#}")),
+                    }
+                }
+                window.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_dub_cookies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                self.tr(
+                    "Chọn tệp cookies.txt của Douyin",
+                    "Choose a Douyin cookies.txt file",
+                )
+                .into(),
+            ),
+        });
+        self.dub_choosing = true;
+        window.refresh();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = picker
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ = this.update_in(cx, |state, window, cx| {
+                state.dub_choosing = false;
+                match result {
+                    Ok(Some(paths)) => {
+                        state.dub_douyin_cookies = paths.into_iter().next();
+                        state.message = None;
+                    }
+                    Ok(None) => {}
+                    Err(error) => state.message = Some(format!("{error:#}")),
+                }
+                window.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_dub_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.dub_choosing
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+        {
             return;
         }
         let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -60,34 +675,86 @@ impl Studio {
             ),
         });
         self.dub_choosing = true;
+        window.refresh();
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = picker
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|paths| paths)
                 .map(|paths| paths.and_then(|files| files.into_iter().next()));
-            let _ = this.update(cx, |s, cx| {
+            let _ = this.update_in(cx, |s, window, cx| {
                 s.dub_choosing = false;
                 match result {
-                    Ok(Some(path))
-                        if path.extension().is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov")
-                        }) =>
-                    {
-                        s.dub_source = Some(path);
-                        s.message = None;
-                    }
-                    Ok(Some(_)) => {
-                        s.message = Some(
-                            s.tr("Hãy chọn tệp MP4 hoặc MOV.", "Choose an MP4 or MOV file.")
-                                .into(),
-                        )
-                    }
+                    Ok(Some(path)) => s.use_local_dub_source(path, window, cx),
                     Err(error) => s.message = Some(format!("{error:#}")),
                     Ok(None) => {}
                 }
+                window.refresh();
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn use_local_dub_source(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if path.is_file()
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov")
+            })
+        {
+            self.reset_dub_player(window, cx);
+            self.dub_source = Some(path);
+            self.dub_downloaded_source = None;
+            self.load_dub_preview(0, cx);
+            self.message = None;
+            window.close_dialog(cx);
+        } else {
+            self.message = Some(
+                self.tr("Hãy chọn tệp MP4 hoặc MOV.", "Choose an MP4 or MOV file.")
+                    .into(),
+            );
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    fn clear_dub_preview(&mut self) {
+        if let Some(cancel) = self.dub_preview_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.dub_preview = None;
+    }
+
+    pub(super) fn load_dub_preview(&mut self, at_ms: u64, cx: &mut Context<Self>) {
+        let Some(video) = self.dub_source.clone() else {
+            return;
+        };
+        if let Some(cancel) = self.dub_preview_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dub_preview_cancel = Some(cancel.clone());
+        let downloaded_source = self.dub_downloaded_source.clone();
+        cx.spawn(async move |this, cx| {
+            let task_cancel = cancel.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let _downloaded_source = downloaded_source;
+                    dubbing::preview(&video, at_ms, &task_cancel)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state
+                    .dub_preview_cancel
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &cancel))
+                {
+                    state.dub_preview_cancel = None;
+                    state.dub_preview = Some(result.map_err(|error| format!("{error:#}")));
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -116,12 +783,20 @@ impl Studio {
                 "Choose an MP4/MOV to replace its audio with the selected take and add selectable captions. If speech runs longer, the last frame holds. Requires FFmpeg and ffprobe.",
             )))
             .child(div().text_sm().text_color(muted).child(hint))
+            .when(current.is_some(), |panel| panel.child(h_flex().gap_2().flex_wrap()
+                .child(Button::new("dub-export-wav").outline()
+                    .label(self.tr("Xuất WAV", "Export WAV"))
+                    .on_click(cx.listener(|state, _, _, cx| state.export(false, cx))))
+                .child(self.export_mp3_button(cx))
+                .child(Button::new("dub-export-srt").outline()
+                    .label(self.tr("Xuất SRT", "Export SRT"))
+                    .on_click(cx.listener(|state, _, _, cx| state.export(true, cx))))))
             .child(h_flex().gap_2().flex_wrap()
                 .child(Button::new("video-export").outline()
                     .label(if self.video_export.is_some() { self.tr("Đang xuất video…", "Exporting video…") }
                         else if self.dub_source.is_some() { self.tr("Xuất MP4…", "Export MP4…") }
                         else { self.tr("Chọn video và xuất MP4…", "Choose video and export MP4…") })
-                    .disabled(self.busy || self.dub_choosing || self.deleting || current.is_none() || self.store.is_none())
+                    .disabled(self.busy || self.dub_choosing || self.dub_download.is_some() || self.dub_transcribe.is_some() || self.deleting || current.is_none() || self.store.is_none())
                     .on_click(cx.listener(|s, _, _, cx| s.export_dubbed_video(cx))))
                 .child(Button::new("video-stop").ghost().label(self.tr("Dừng xuất", "Cancel video export"))
                     .disabled(self.video_export.as_ref().is_none_or(|c| c.load(Ordering::Relaxed)))
@@ -132,7 +807,11 @@ impl Studio {
     }
 
     fn export_dubbed_video(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.deleting {
+        if self.busy
+            || self.deleting
+            || self.dub_download.is_some()
+            || self.dub_transcribe.is_some()
+        {
             return;
         }
         let Some(take) = self.selected.as_ref().filter(|t| t.has_subtitles) else {

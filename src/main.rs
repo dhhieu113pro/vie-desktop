@@ -1,6 +1,10 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 const APP_NAME: &str = "Vie Voices";
 
 mod about_view;
+mod ai_providers;
+mod ai_providers_view;
 mod appearance;
 mod audio_export;
 mod audio_export_view;
@@ -18,6 +22,8 @@ mod dictionary;
 mod dictionary_view;
 mod documents;
 mod documents_view;
+mod dub_player;
+mod dub_translation;
 mod dubbing;
 mod dubbing_view;
 mod history_view;
@@ -28,6 +34,7 @@ mod models;
 mod models_view;
 mod preferences;
 mod runtime_privacy;
+mod speech;
 mod studio;
 mod studio_layout;
 mod subtitles;
@@ -83,6 +90,7 @@ enum Page {
     Setup,
     About,
     Clone,
+    AiProviders,
 }
 
 struct Playback {
@@ -121,10 +129,29 @@ struct Studio {
     page: Page,
     english: bool,
     appearance: Appearance,
+    cuda_enabled: bool,
+    cuda_checking: bool,
+    cuda_error: Option<String>,
     text: Entity<TextareaState>,
     batch_text: Entity<TextareaState>,
     dialogue_text: Entity<TextareaState>,
     subtitle_text: Entity<TextareaState>,
+    subtitle_cue_text: Entity<TextareaState>,
+    subtitle_cue_draft: Option<subtitles_view::CueDraft>,
+    subtitle_show_source: bool,
+    dub_original_transcript: Option<String>,
+    dub_caption_language: Option<String>,
+    dub_reviewed_text: Option<SharedString>,
+    dub_translation_progress: Option<(Arc<dialogue::Progress>, usize)>,
+    dub_translation_uses_api: bool,
+    ai_profiles: ai_providers::Profiles,
+    ai_provider_editor: ai_providers_view::ProviderEditor,
+    dub_inspector: subtitles_view::DubInspector,
+    dub_timeline_list: bool,
+    dub_timeline_fit: bool,
+    dub_filmstrip_scroll: ScrollHandle,
+    dub_playhead_drag: Option<subtitles_view::PlayheadDrag>,
+    dub_cue_list_scroll: ScrollHandle,
     document: Option<documents::Imported>,
     document_page: usize,
     document_loading: bool,
@@ -145,6 +172,14 @@ struct Studio {
     subtitle_progress: Option<(Arc<dialogue::Progress>, usize)>,
     video_export: Option<Arc<AtomicBool>>,
     dub_source: Option<PathBuf>,
+    dub_link: Entity<InputState>,
+    dub_douyin_cookies: Option<PathBuf>,
+    dub_download: Option<Arc<dubbing::DownloadProgress>>,
+    dub_transcribe: Option<Arc<speech::Progress>>,
+    dub_downloaded_source: Option<Arc<tempfile::TempDir>>,
+    dub_preview: Option<Result<dubbing::Preview, String>>,
+    dub_preview_cancel: Option<Arc<AtomicBool>>,
+    dub_player: dub_player::Player,
     dub_choosing: bool,
     mp3_exporting: bool,
     dialogue_voices: std::collections::HashMap<String, &'static str>,
@@ -212,7 +247,10 @@ impl Studio {
                 .rows(10)
                 .placeholder("1\n00:00:00,000 --> 00:00:02,000\nXin chào.")
         });
-        let mut _subscriptions = [&text, &batch_text, &dialogue_text, &subtitle_text]
+        let subtitle_cue_text = cx.new(|cx| TextareaState::new(window, cx).rows(5));
+        let dub_link = cx.new(|cx| InputState::new(window, cx).placeholder("https://…"));
+        let ai_provider_editor = ai_providers_view::ProviderEditor::new(window, cx);
+        let mut _subscriptions = [&text, &batch_text, &dialogue_text]
             .into_iter()
             .map(|input| {
                 cx.subscribe_in(input, window, |_, _, event: &InputEvent, _, cx| {
@@ -222,6 +260,26 @@ impl Studio {
                 })
             })
             .collect::<Vec<_>>();
+        _subscriptions.push(cx.subscribe_in(
+            &subtitle_text,
+            window,
+            |state, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if state.dub_reviewed_text.as_ref() != Some(&input.read(cx).value()) {
+                        state.dub_reviewed_text = None;
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        let dub_player = dub_player::Player::new(cx);
+        _subscriptions.push(cx.subscribe_in(
+            &dub_player.seek,
+            window,
+            |state, _, event: &gpui_kit::component::slider::SliderEvent, window, cx| {
+                state.dub_slider_changed(event, window, cx);
+            },
+        ));
         let voice_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Tìm giọng / Find a voice…"));
         _subscriptions.push(cx.subscribe_in(
@@ -240,6 +298,15 @@ impl Studio {
             Ok(store) => (Some(store), None),
             Err(err) => (None, Some(err.to_string())),
         };
+        let ai_profiles = store
+            .as_ref()
+            .map(|store| ai_providers::Profiles::read(store.root()))
+            .transpose()
+            .unwrap_or_else(|error| {
+                message = Some(format!("Could not read AI providers: {error:#}"));
+                None
+            })
+            .unwrap_or_default();
         let dictionary_raw = store
             .as_ref()
             .map(|store| dictionary::read_saved(store.root()))
@@ -298,14 +365,33 @@ impl Studio {
                 cx.notify();
             }
         }));
-        Self {
+        let mut studio = Self {
             page: Page::Studio,
             english: prefs.english,
             appearance: prefs.appearance,
+            cuda_enabled: false,
+            cuda_checking: false,
+            cuda_error: None,
             text,
             batch_text,
             dialogue_text,
             subtitle_text,
+            subtitle_cue_text,
+            subtitle_cue_draft: None,
+            subtitle_show_source: false,
+            dub_original_transcript: None,
+            dub_caption_language: None,
+            dub_reviewed_text: None,
+            dub_translation_progress: None,
+            dub_translation_uses_api: false,
+            ai_profiles,
+            ai_provider_editor,
+            dub_inspector: subtitles_view::DubInspector::Video,
+            dub_timeline_list: false,
+            dub_timeline_fit: false,
+            dub_filmstrip_scroll: ScrollHandle::new(),
+            dub_playhead_drag: None,
+            dub_cue_list_scroll: ScrollHandle::new(),
             document: None,
             document_page: 0,
             document_loading: false,
@@ -326,6 +412,14 @@ impl Studio {
             subtitle_progress: None,
             video_export: None,
             dub_source: None,
+            dub_link,
+            dub_douyin_cookies: None,
+            dub_download: None,
+            dub_transcribe: None,
+            dub_downloaded_source: None,
+            dub_preview: None,
+            dub_preview_cancel: None,
+            dub_player,
             dub_choosing: false,
             mp3_exporting: false,
             dialogue_voices: std::collections::HashMap::new(),
@@ -368,7 +462,11 @@ impl Studio {
             busy: false,
             message,
             _subscriptions,
+        };
+        if prefs.cuda {
+            studio.select_compute_device(true, cx);
         }
+        studio
     }
 
     fn tr(&self, vi: &'static str, en: &'static str) -> &'static str {
@@ -379,7 +477,6 @@ impl Studio {
         if self.busy {
             return;
         }
-        self.engine_picker_open = false;
         if self.engine != engine {
             self.audition.stop();
             self.language_picker_open = false;
@@ -410,6 +507,7 @@ impl Studio {
             voice: self.current_voice().to_owned(),
             language: self.language.into(),
             speed: self.speed,
+            cuda: self.cuda_enabled,
         };
         if let Err(error) = prefs.write(store.root()) {
             self.message = Some(format!("{error:#}"));
@@ -1092,6 +1190,15 @@ impl Studio {
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
+        if self.page == Page::Subtitles && self.dub_player.fullscreen && window.is_fullscreen() {
+            return v_flex()
+                .size_full()
+                .child(self.dub_video_player(cx))
+                .into_any_element();
+        }
+        if self.page != Page::Subtitles && self.dub_player.is_playing() {
+            self.stop_dub_player(window);
+        }
         let wide = viewport.width >= px(930.);
         let generate_in_panel = wide && viewport.height >= px(720.);
         let border = cx.theme().border;
@@ -1101,9 +1208,6 @@ impl Render for Studio {
         let sidebar = cx.theme().muted;
         let rail = viewport.width < px(700.);
         let navigation = self.cit_navigation(rail, cx);
-        let engine_options = self
-            .engine_picker_open
-            .then(|| self.engine_options(cx).into_any_element());
         let (play_label, detail) = {
             let p = self.playback.as_ref();
             let playing = p.is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
@@ -1127,7 +1231,7 @@ impl Render for Studio {
                 .into_any_element(),
             Page::Batch => self.batch_page(wide, cx).into_any_element(),
             Page::Dialogue => self.dialogue_page(wide, cx).into_any_element(),
-            Page::Subtitles => self.subtitle_page(wide, cx).into_any_element(),
+            Page::Subtitles => self.subtitle_page(viewport, cx).into_any_element(),
             Page::Documents => self.document_page(wide, cx).into_any_element(),
             Page::Lecture => self.lecture_page(wide, cx).into_any_element(),
             Page::Compose => self.compose_page(wide, cx).into_any_element(),
@@ -1135,32 +1239,11 @@ impl Render for Studio {
             Page::History => self.history(wide, cx).into_any_element(),
             Page::Setup => self.setup(wide, cx).into_any_element(),
             Page::About => self.about(cx).into_any_element(),
+            Page::AiProviders => self.ai_providers_page(cx).into_any_element(),
             Page::Clone => self.clone_info(wide, cx).into_any_element(),
         };
         let generate =
             (self.page == Page::Studio && !generate_in_panel).then(|| self.generate_button(cx));
-        let (appearance_icon, appearance_label) = match self.appearance {
-            Appearance::System => (
-                gpui_kit::assets::IconName::Monitor,
-                self.tr("Hệ thống", "System"),
-            ),
-            Appearance::Light => (gpui_kit::assets::IconName::Sun, self.tr("Sáng", "Light")),
-            Appearance::Dark => (gpui_kit::assets::IconName::Moon, self.tr("Tối", "Dark")),
-        };
-        let theme_button = Button::new("toggle-appearance")
-            .outline()
-            .icon(appearance_icon)
-            .label(appearance_label)
-            .tooltip(self.tr(
-                "Đổi giao diện: Hệ thống, Sáng, Tối",
-                "Cycle appearance: System, Light, Dark",
-            ))
-            .on_click(cx.listener(|s, _, window, cx| {
-                s.appearance = s.appearance.next();
-                appearance::apply(s.appearance, window, cx);
-                s.save_preferences();
-                cx.notify();
-            }));
         let can_play_take = self.selected.is_some() && self.store.is_some();
         let can_play = (can_play_take || self.audition.active())
             && !self.document_run.as_ref().is_some_and(|run| run.preparing);
@@ -1231,92 +1314,104 @@ impl Render for Studio {
                         h_flex()
                             .gap_2()
                             .child(self.engine_control(cx))
-                            .child(theme_button)
-                            .child(
-                                Button::new("toggle-language")
-                                    .outline()
-                                    .label(if self.english { "VI" } else { "EN" })
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.english = !s.english;
-                                        s.save_preferences();
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(self.appearance_control("toggle-appearance", cx))
+                            .child(self.interface_language_control("toggle-language", true, cx)),
                     ),
             )
-            .children(engine_options)
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .child(
-                        v_flex()
-                            .id("sidebar")
-                            .w(px(if rail { 58. } else { 186. }))
-                            .overflow_y_scroll()
-                            .h_full()
-                            .flex_shrink_0()
-                            .gap_6()
-                            .p(px(if rail { 7. } else { 16. }))
-                            .bg(sidebar)
-                            .border_r_1()
-                            .border_color(border)
-                            .child(navigation),
-                    )
+                    .when(self.page != Page::Subtitles, |row| {
+                        row.child(
+                            v_flex()
+                                .id("sidebar")
+                                .w(px(if rail { 58. } else { 186. }))
+                                .overflow_y_scroll()
+                                .h_full()
+                                .flex_shrink_0()
+                                .gap_6()
+                                .p(px(if rail { 7. } else { 16. }))
+                                .bg(sidebar)
+                                .border_r_1()
+                                .border_color(border)
+                                .child(navigation),
+                        )
+                    })
                     .child(
                         div()
                             .id("workspace")
                             .flex_1()
                             .h_full()
                             .min_w_0()
-                            .overflow_y_scroll()
-                            .p_4()
+                            .min_h_0()
+                            .when(self.page == Page::Subtitles, |workspace| {
+                                workspace.overflow_hidden()
+                            })
+                            .when(self.page != Page::Subtitles, |workspace| {
+                                workspace.overflow_y_scroll().p_4()
+                            })
                             .child(body),
                     ),
             )
-            .child(
-                v_flex()
-                    .px_5()
-                    .py_3()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(
-                                Button::new("play")
-                                    .outline()
-                                    .label(play_label)
-                                    .disabled(!can_play)
-                                    .on_click(cx.listener(|s, _, _, cx| s.play(cx))),
-                            )
-                            .child(div().flex_1().text_sm().text_color(muted).child(detail))
-                            .child(
-                                Button::new("export")
-                                    .outline()
-                                    .label(self.tr("Xuất WAV", "Export WAV"))
-                                    .disabled(!can_play_take)
-                                    .on_click(cx.listener(|s, _, _, cx| s.export(false, cx))),
-                            )
-                            .child(self.export_mp3_button(cx))
-                            .children(export_subtitle)
-                            .children(generate),
-                    )
-                    .children(transport_progress)
-                    .children(
-                        self.audition_error().map(|message| {
+            .when(self.page == Page::Subtitles, |root| {
+                root.children(self.message.clone().map(|message| {
+                    div()
+                        .id("dub-status")
+                        .flex_shrink_0()
+                        .max_h(px(54.))
+                        .overflow_y_scroll()
+                        .px_4()
+                        .py_1()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(message)
+                }))
+            })
+            .when(self.page != Page::Subtitles, |root| {
+                root.child(
+                    v_flex()
+                        .px_5()
+                        .py_3()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(border)
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("play")
+                                        .outline()
+                                        .label(play_label)
+                                        .disabled(!can_play)
+                                        .on_click(cx.listener(|s, _, _, cx| s.play(cx))),
+                                )
+                                .child(div().flex_1().text_sm().text_color(muted).child(detail))
+                                .child(
+                                    Button::new("export")
+                                        .outline()
+                                        .label(self.tr("Xuất WAV", "Export WAV"))
+                                        .disabled(!can_play_take)
+                                        .on_click(cx.listener(|s, _, _, cx| s.export(false, cx))),
+                                )
+                                .child(self.export_mp3_button(cx))
+                                .children(export_subtitle)
+                                .children(generate),
+                        )
+                        .children(transport_progress)
+                        .children(self.audition_error().map(|message| {
                             div().text_sm().text_color(muted).child(message.to_owned())
-                        }),
-                    )
-                    .children(
-                        self.message
-                            .clone()
-                            .map(|message| div().text_sm().text_color(muted).child(message)),
-                    ),
-            )
+                        }))
+                        .children(
+                            self.message
+                                .clone()
+                                .map(|message| div().text_sm().text_color(muted).child(message)),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 }
 
@@ -1358,8 +1453,12 @@ enum StartupProject {
 }
 
 fn main() -> Result<()> {
-    runtime_privacy::before_runtime()?;
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if !arguments.is_empty() {
+        attach_parent_console();
+    }
+    runtime_privacy::before_runtime()?;
     let open = match arguments.as_slice() {
         [flag, output] if flag == "--smoke" => return run_smoke(Engine::Kokoro, output.as_ref()),
         [flag, model, output] if flag == "--smoke" => {
@@ -1412,4 +1511,18 @@ fn main() -> Result<()> {
             .expect("Could not open Vie Voices");
         });
     Ok(())
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+
+    // SAFETY: ATTACH_PARENT_PROCESS is the documented sentinel and requires no pointers.
+    // A launch without a parent console can continue normally.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }

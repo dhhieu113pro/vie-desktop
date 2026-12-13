@@ -7,7 +7,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+axum = "0.7"
 csv = "1.4"
+ezrouter = { path = "vendor/ezrouter" }
 regex = "1.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 sha2 = "0.10"
@@ -15,6 +17,7 @@ dirs = "6"
 futures-channel = "0.3"
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "57db94a3eaa74709237dfb37c61e764759b1906e" }
 hound = "3.5"
+image = { version = "0.25", default-features = false }
 lopdf = { version = "0.47", default-features = false }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 quick-xml = "0.37.5"
@@ -22,11 +25,16 @@ rodio = { version = "0.21", default-features = false, features = ["playback", "w
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["rt"] }
 unicode-normalization = "0.1"
 unicode-width = "0.2"
 vie-core = { git = "https://github.com/dhhieu113pro/vie", rev = "bbf703220a45a8e71b1c41dd9d42351371b18640", features = ["kokoro", "vieneu", "supertonic"] }
 vie-shared = { git = "https://github.com/dhhieu113pro/vie", rev = "bbf703220a45a8e71b1c41dd9d42351371b18640" }
+whisper-rs = "0.16"
 zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+embed-resource = "3.0"
 
 # Vie’s native MSVC distribution uses this upstream patch for SoXR discovery.
 [patch.crates-io]

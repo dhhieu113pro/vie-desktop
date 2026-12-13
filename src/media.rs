@@ -11,6 +11,17 @@ use std::{
 
 pub const LOCAL: &[&str] = &["-protocol_whitelist", "file,pipe"];
 
+pub(crate) fn command(name: &str) -> Command {
+    let executable = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|exe| exe.is_file());
+    match executable {
+        Some(exe) => Command::new(exe),
+        None => Command::new(name),
+    }
+}
+
 pub fn check(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "Media export cancelled.");
     Ok(())
@@ -21,7 +32,7 @@ pub fn ffmpeg(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let mut command = Command::new("ffmpeg");
+    let mut command = command("ffmpeg");
     command
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
         .args(args);
@@ -41,7 +52,7 @@ pub fn ffprobe(
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
     let mut capture = tempfile::tempfile_in(dir)?;
-    let mut command = Command::new("ffprobe");
+    let mut command = command("ffprobe");
     command.args(["-v", "error"]).args(args);
     run(
         command,
@@ -61,16 +72,34 @@ pub fn ffprobe(
     Ok(output)
 }
 
-fn run(
-    mut command: Command,
+pub(crate) fn run(
+    command: Command,
     name: &str,
     dir: &Path,
     stdout: Stdio,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<()> {
+    run_with_poll(command, name, dir, stdout, cancel, timeout, || {})
+}
+
+pub(crate) fn run_with_poll(
+    mut command: Command,
+    name: &str,
+    dir: &Path,
+    stdout: Stdio,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    mut poll: impl FnMut(),
+) -> Result<()> {
     check(cancel)?;
     let mut log = tempfile::tempfile_in(dir)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = command
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -89,8 +118,14 @@ fn run(
             return Err(error);
         }
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(60)),
+            Ok(Some(status)) => {
+                poll();
+                break status;
+            }
+            Ok(None) => {
+                poll();
+                std::thread::sleep(Duration::from_millis(60));
+            }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
