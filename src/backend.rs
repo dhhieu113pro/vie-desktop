@@ -616,6 +616,22 @@ fn local_runtime() -> Result<OrtEnv> {
         .map_err(anyhow::Error::msg)
 }
 
+pub fn select_cuda(enabled: bool) -> Result<bool> {
+    if enabled {
+        let runtime = local_runtime().context("Could not load the ONNX Runtime library")?;
+        anyhow::ensure!(
+            OrtEnv::gpu_available(),
+            "The loaded ONNX Runtime library has no CUDA provider. Point ORT_DYLIB_PATH at a CUDA-enabled ONNX Runtime and restart Vie Voices."
+        );
+        ort::session::builder::SessionBuilder::new(runtime.environment())?
+            .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])
+            .map_err(|error| anyhow!("Could not initialize the CUDA provider: {error}"))?;
+    }
+    let changed = OrtEnv::gpu_enabled() != enabled;
+    OrtEnv::set_gpu(enabled);
+    Ok(changed)
+}
+
 pub struct Backend {
     roots: crate::models::Roots,
     data_root: PathBuf,

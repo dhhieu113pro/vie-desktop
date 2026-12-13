@@ -5,15 +5,433 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs,
-    path::Path,
-    sync::atomic::AtomicBool,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    time::Duration,
 };
 
 const MAX_SECONDS: f64 = 1_800.;
 const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const VIDEO: &[&str] = &["-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0"];
+pub(crate) const VIDEO: &[&str] = &["-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0"];
+const PROGRESS_PREFIX: &str = "vie-download:";
+
+#[derive(Default)]
+pub struct DownloadProgress {
+    pub cancelled: AtomicBool,
+    pub loading_transcript: AtomicBool,
+    // Zero represents an unknown total. Known percentages are stored plus one.
+    percent: AtomicU8,
+}
+
+pub struct DownloadedVideo {
+    pub directory: tempfile::TempDir,
+    pub path: PathBuf,
+    pub transcript: Result<Option<YoutubeTranscript>>,
+}
+
+pub struct YoutubeTranscript {
+    pub cues: Vec<subtitles::Cue>,
+    pub language: String,
+}
+
+fn downloader() -> Command {
+    let mut command = media::command("yt-dlp");
+    command.args([
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--js-runtimes",
+        "node",
+        "--no-playlist",
+        "--no-cache-dir",
+        "--socket-timeout",
+        "20",
+    ]);
+    command
+}
+
+fn is_youtube(url: &reqwest::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be")
+    )
+}
+
+impl DownloadProgress {
+    pub fn percent(&self) -> Option<u8> {
+        self.percent.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    fn read_line(&self, line: &[u8]) {
+        let percent = std::str::from_utf8(line)
+            .ok()
+            .and_then(|line| line.trim().strip_prefix(PROGRESS_PREFIX))
+            .and_then(|value| value.trim().strip_suffix('%'))
+            .and_then(|value| value.trim().parse::<f32>().ok());
+        if let Some(percent) = percent.filter(|value| (0.0..=100.0).contains(value)) {
+            self.percent.fetch_max(percent as u8 + 1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn video_link(input: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(input.trim()).context("Paste a YouTube or Douyin video link.")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none(),
+        "Use an HTTPS link to a single YouTube or Douyin video."
+    );
+    let path = url.path();
+    let supported = match url.host_str() {
+        Some("youtube.com" | "www.youtube.com" | "m.youtube.com") => {
+            (path == "/watch"
+                && url
+                    .query_pairs()
+                    .any(|(key, value)| key == "v" && !value.is_empty()))
+                || path.starts_with("/shorts/")
+                || path.starts_with("/live/")
+        }
+        Some("youtu.be" | "v.douyin.com") => path.len() > 1,
+        Some("douyin.com" | "www.douyin.com") => {
+            if path.trim_end_matches('/') == "/jingxuan"
+                && let Some((_, id)) = url.query_pairs().find(|(key, id)| {
+                    key == "modal_id"
+                        && !id.is_empty()
+                        && id.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
+                return Ok(reqwest::Url::parse(&format!(
+                    "https://www.douyin.com/video/{id}"
+                ))?);
+            }
+            path.starts_with("/video/") || path.starts_with("/share/video/")
+        }
+        _ => false,
+    };
+    ensure!(
+        supported,
+        "Use an HTTPS link to a single YouTube or Douyin video."
+    );
+    Ok(url)
+}
+
+pub fn download(
+    url: reqwest::Url,
+    douyin_cookies: Option<&Path>,
+    import_transcript: bool,
+    progress: &DownloadProgress,
+) -> Result<DownloadedVideo> {
+    let directory = tempfile::tempdir()?;
+    let mut command = downloader();
+    let fetch_transcript = import_transcript && is_youtube(&url);
+    if fetch_transcript {
+        command.args(["--write-info-json", "--output", "infojson:youtube"]);
+    }
+    let cookies = douyin_cookies
+        .filter(|_| {
+            matches!(
+                url.host_str(),
+                Some("douyin.com" | "www.douyin.com" | "v.douyin.com")
+            )
+        })
+        .map(|source| -> Result<_> {
+            local_input(source, &["txt"], 1024 * 1024)?;
+            let scratch = tempfile::tempdir()?;
+            let copy = scratch.path().join("cookies.txt");
+            fs::copy(source, &copy).context("Could not read the Douyin cookies file")?;
+            command.arg("--cookies").arg(copy);
+            Ok(scratch)
+        })
+        .transpose()?;
+    command
+        .args([
+            "--progress",
+            "--newline",
+            "--color",
+            "never",
+            "--progress-template",
+            "download:vie-download:%(progress._percent_str)s",
+            "--progress-delta",
+            "0.2",
+            "--no-mtime",
+            "--match-filters",
+            "!is_live & duration <= 1800",
+            "--max-filesize",
+            "1G",
+            "--format",
+            "best[ext=mp4]",
+            "--restrict-filenames",
+            "--output",
+            "%(title).100s [%(id)s].%(ext)s",
+            "--",
+        ])
+        .arg(url.as_str());
+    let output = tempfile::NamedTempFile::new_in(directory.path())?;
+    let mut reader = BufReader::new(output.reopen()?);
+    let mut line = Vec::new();
+    media::run_with_poll(
+        command,
+        "yt-dlp",
+        directory.path(),
+        Stdio::from(output.reopen()?),
+        &progress.cancelled,
+        Duration::from_secs(600),
+        || {
+            while reader
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|bytes| bytes > 0)
+            {
+                if line.last() != Some(&b'\n') {
+                    break;
+                }
+                progress.read_line(&line);
+                line.clear();
+            }
+        },
+    )?;
+    drop(cookies);
+    let mut files = fs::read_dir(directory.path())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        });
+    let path = files.next().context(
+        "No MP4 was downloaded. Choose a video with an available MP4 under 30 minutes and 1 GB.",
+    )?;
+    ensure!(
+        files.next().is_none(),
+        "The link returned more than one video."
+    );
+    local_input(&path, &["mp4"], 1024 * 1024 * 1024)?;
+    let transcript = if fetch_transcript {
+        progress.loading_transcript.store(true, Ordering::Relaxed);
+        youtube_transcript(&url, directory.path(), &progress.cancelled)
+    } else {
+        Ok(None)
+    };
+    Ok(DownloadedVideo {
+        directory,
+        path,
+        transcript,
+    })
+}
+
+#[derive(Deserialize)]
+struct SubtitleInventory {
+    language: Option<String>,
+    #[serde(default)]
+    subtitles: BTreeMap<String, serde::de::IgnoredAny>,
+    #[serde(default)]
+    automatic_captions: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+fn youtube_transcript(
+    url: &reqwest::Url,
+    directory: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<YoutubeTranscript>> {
+    let info = directory.join("youtube.info.json");
+    let file = fs::File::open(&info)?;
+    let inventory: SubtitleInventory = serde_json::from_reader(BufReader::new(file))?;
+    let _ = fs::remove_file(info);
+    let original = inventory
+        .automatic_captions
+        .keys()
+        .find_map(|key| key.strip_suffix("-orig"));
+    let language = inventory.language.as_deref().or(original);
+    let track = language
+        .and_then(|language| {
+            inventory
+                .subtitles
+                .get_key_value(language)
+                .map(|(key, _)| key)
+                .or_else(|| {
+                    inventory
+                        .automatic_captions
+                        .get_key_value(&format!("{language}-orig"))
+                        .map(|(key, _)| key)
+                })
+                .or_else(|| {
+                    inventory
+                        .automatic_captions
+                        .get_key_value(language)
+                        .map(|(key, _)| key)
+                })
+        })
+        .or_else(|| {
+            inventory
+                .automatic_captions
+                .keys()
+                .find(|key| key.ends_with("-orig"))
+        })
+        .or_else(|| inventory.subtitles.keys().find(|key| *key != "live_chat"));
+    let Some(track) = track else {
+        return Ok(None);
+    };
+    let mut command = downloader();
+    command
+        .args([
+            "--skip-download",
+            "--write-subs",
+            "--write-auto-subs",
+            "--sub-langs",
+            &format!("^{}$", regex::escape(track)),
+            "--sub-format",
+            "json3/vtt",
+            "--no-progress",
+            "--output",
+            "captions.%(ext)s",
+            "--",
+        ])
+        .arg(url.as_str());
+    media::run(
+        command,
+        "yt-dlp captions",
+        directory,
+        Stdio::null(),
+        cancel,
+        Duration::from_secs(60),
+    )?;
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("captions."))
+        {
+            let cues = match path.extension().and_then(OsStr::to_str) {
+                Some("json3") => youtube_json3(&text_import::read_ext(&path, "json3")?)?,
+                Some("vtt") => subtitles::parse(&text_import::read_ext(&path, "vtt")?)?,
+                _ => continue,
+            };
+            if !cues.is_empty() {
+                return Ok(Some(YoutubeTranscript {
+                    cues,
+                    language: track.trim_end_matches("-orig").to_owned(),
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Deserialize)]
+struct YoutubeCaptions {
+    events: Vec<YoutubeCaption>,
+}
+
+#[derive(Deserialize)]
+struct YoutubeCaption {
+    #[serde(rename = "tStartMs")]
+    start_ms: u64,
+    #[serde(rename = "dDurationMs", default)]
+    duration_ms: u64,
+    #[serde(default)]
+    segs: Vec<YoutubeSegment>,
+}
+
+#[derive(Deserialize)]
+struct YoutubeSegment {
+    #[serde(default)]
+    utf8: String,
+}
+
+fn youtube_json3(text: &str) -> Result<Vec<subtitles::Cue>> {
+    let captions: YoutubeCaptions = serde_json::from_str(text)?;
+    let mut cues: Vec<_> = captions
+        .events
+        .into_iter()
+        .filter_map(|event| {
+            let text: String = event.segs.into_iter().map(|segment| segment.utf8).collect();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let end_ms = event
+                .start_ms
+                .saturating_add(event.duration_ms)
+                .min(subtitles::MAX_MS);
+            (!text.is_empty() && end_ms > event.start_ms).then_some(subtitles::Cue {
+                start_ms: event.start_ms,
+                end_ms,
+                text,
+            })
+        })
+        .collect();
+    cues.sort_by_key(|cue| cue.start_ms);
+    for index in 1..cues.len() {
+        let start = cues[index].start_ms;
+        let previous = &mut cues[index - 1];
+        previous.end_ms = previous.end_ms.min(start.max(previous.start_ms + 1));
+    }
+    let per_cue = cues.len().div_ceil(subtitles::MAX_CUES);
+    if per_cue <= 1 {
+        return Ok(cues);
+    }
+    Ok(cues
+        .chunks(per_cue)
+        .map(|group| subtitles::Cue {
+            start_ms: group[0].start_ms,
+            end_ms: group.last().expect("nonempty caption group").end_ms,
+            text: group
+                .iter()
+                .map(|cue| cue.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        })
+        .collect())
+}
+
+pub struct Preview {
+    directory: tempfile::TempDir,
+    pub duration_ms: u64,
+}
+
+impl Preview {
+    pub fn image(&self) -> std::path::PathBuf {
+        self.directory.path().join("frame.png")
+    }
+}
+
+pub fn preview(video: &Path, at_ms: u64, cancel: &AtomicBool) -> Result<Preview> {
+    local_input(video, &["mp4", "mov"], MAX_SOURCE_BYTES)?;
+    let directory = tempfile::tempdir()?;
+    let duration = video_duration(video, directory.path(), cancel)?;
+    let preview = Preview {
+        directory,
+        duration_ms: (duration * 1000.).round() as u64,
+    };
+    let at = (at_ms as f64 / 1000.).min((duration - 0.1).max(0.));
+    let mut args = Vec::new();
+    add(&mut args, LOCAL);
+    add(&mut args, VIDEO);
+    add(&mut args, &["-ss", &format!("{at:.3}"), "-i"]);
+    args.push(video.as_os_str().into());
+    add(
+        &mut args,
+        &[
+            "-map",
+            "0:V:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=640:-2",
+            "-threads",
+            "1",
+        ],
+    );
+    args.push(preview.image().into_os_string());
+    media::ffmpeg(preview.directory.path(), &args, cancel)?;
+    ensure!(
+        preview.image().is_file(),
+        "No video frame is available at that time."
+    );
+    Ok(preview)
+}
 
 #[derive(Deserialize)]
 struct Probe {

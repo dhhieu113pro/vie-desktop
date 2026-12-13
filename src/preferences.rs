@@ -15,16 +15,6 @@ pub enum Appearance {
     System,
 }
 
-impl Appearance {
-    pub fn next(self) -> Self {
-        match self {
-            Self::System => Self::Light,
-            Self::Light => Self::Dark,
-            Self::Dark => Self::System,
-        }
-    }
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -34,6 +24,7 @@ pub struct Preferences {
     pub voice: String,
     pub language: String,
     pub speed: i32,
+    pub cuda: bool,
 }
 
 impl Default for Preferences {
@@ -46,6 +37,7 @@ impl Default for Preferences {
             voice: engine.default_voice().into(),
             language: engine.default_language().into(),
             speed: 100,
+            cuda: false,
         }
     }
 }
@@ -102,9 +94,9 @@ mod tests {
         ] {
             let prefs: Preferences = serde_json::from_str(json).unwrap();
             assert!(prefs.english);
+            assert!(!prefs.cuda);
             assert_eq!(prefs.appearance, Appearance::System);
         }
-        assert_eq!(Appearance::System.next().next().next(), Appearance::System);
     }
 
     #[test]
@@ -116,6 +108,7 @@ mod tests {
             voice: "unknown".into(),
             language: "en".into(),
             speed: 525,
+            cuda: true,
             engine: Engine::Turbo,
         };
         prefs.write(temp.path()).unwrap();
@@ -126,6 +119,7 @@ mod tests {
         assert_eq!(read.voice(), read.engine.default_voice());
         assert_eq!(read.language(), read.engine.default_language());
         assert_eq!(read.speed(), 100);
+        assert!(read.cuda);
         std::fs::write(temp.path().join("preferences.json"), b"broken").unwrap();
         assert!(!Preferences::read(temp.path()).english);
     }

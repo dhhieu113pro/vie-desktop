@@ -47,16 +47,38 @@ fn set_bundled_windows_runtime() -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     if let Some(root) = exe.parent() {
         let runtime = root.join("runtime");
-        for (key, file) in [
-            ("ORT_DYLIB_PATH", "onnxruntime.dll"),
-            ("SEA_G2P_LIB", "sea_g2p_rs.dll"),
+        let cuda = runtime.join("cuda");
+        let ort = if cuda.join("onnxruntime.dll").is_file()
+            && cuda.join("onnxruntime_providers_cuda.dll").is_file()
+        {
+            cuda.join("onnxruntime.dll")
+        } else {
+            runtime.join("onnxruntime.dll")
+        };
+        for (key, path) in [
+            ("ORT_DYLIB_PATH", ort),
+            ("SEA_G2P_LIB", runtime.join("sea_g2p_rs.dll")),
         ] {
-            let path = runtime.join(file);
             if std::env::var_os(key).is_none() && path.is_file() {
                 // SAFETY: Windows environment mutation is thread-safe, and
                 // this runs before either runtime is initialized.
                 unsafe { std::env::set_var(key, path) };
             }
+        }
+        if let Some(directory) = std::env::var_os("ORT_DYLIB_PATH")
+            .map(std::path::PathBuf::from)
+            .and_then(|path| path.parent().map(std::path::Path::to_owned))
+            .filter(|directory| {
+                directory.is_absolute()
+                    && directory.join("onnxruntime_providers_cuda.dll").is_file()
+            })
+        {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let paths = std::iter::once(directory).chain(std::env::split_paths(&path));
+            let updated = std::env::join_paths(paths).map_err(std::io::Error::other)?;
+            // SAFETY: Windows environment mutation is thread-safe, and CUDA
+            // dependent DLLs are resolved only after this startup configuration.
+            unsafe { std::env::set_var("PATH", updated) };
         }
     }
     Ok(())

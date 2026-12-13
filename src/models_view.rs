@@ -1,6 +1,104 @@
 use super::*;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
 impl Studio {
+    fn compute_device_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let studio = cx.entity().downgrade();
+        let enabled = self.cuda_enabled;
+        let muted = cx.theme().muted_foreground;
+        let label = self.tr("Thiết bị tổng hợp", "Speech device");
+        let status = if self.cuda_checking {
+            self.tr("Đang kiểm tra thiết bị…", "Checking device…")
+        } else if enabled {
+            self.tr(
+                "Các lượt tạo giọng mới dùng CUDA.",
+                "New speech jobs use CUDA.",
+            )
+        } else {
+            self.tr(
+                "Các lượt tạo giọng mới dùng CPU.",
+                "New speech jobs use the CPU.",
+            )
+        };
+        v_flex()
+            .gap_2()
+            .pt_2()
+            .child(div().text_sm().font_semibold().child(label))
+            .child(
+                Button::new("settings-compute-device")
+                    .outline()
+                    .label(if enabled { "CUDA (NVIDIA GPU)" } else { "CPU" })
+                    .accessibility_label(format!(
+                        "{label} · {}",
+                        if enabled { "CUDA" } else { "CPU" }
+                    ))
+                    .dropdown_caret(true)
+                    .disabled(self.busy || self.cuda_checking || self.worker.is_none())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (cuda, label) in [(false, "CPU"), (true, "CUDA (NVIDIA GPU)")] {
+                            let studio = studio.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label).checked(cuda == enabled).on_click(
+                                    move |_, _, cx| {
+                                        let _ = studio.update(cx, |state, cx| {
+                                            state.select_compute_device(cuda, cx)
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(div().text_sm().text_color(muted).child(status))
+            .children(self.cuda_error.as_ref().map(|error| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone())
+            }))
+    }
+
+    pub(super) fn select_compute_device(&mut self, cuda: bool, cx: &mut Context<Self>) {
+        if self.busy
+            || self.cuda_checking
+            || (self.cuda_enabled == cuda && self.cuda_error.is_none())
+        {
+            return;
+        }
+        let Some(worker) = &self.worker else { return };
+        self.audition.stop();
+        self.cuda_error = None;
+        let response = match worker.compute_device(cuda) {
+            Ok(response) => response,
+            Err(error) => {
+                self.cuda_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.cuda_checking = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = response
+                .await
+                .map_err(|_| anyhow!("The synthesis worker stopped"))
+                .and_then(|result| result);
+            let _ = this.update(cx, |state, cx| {
+                state.cuda_checking = false;
+                match result {
+                    Ok(()) => {
+                        state.cuda_enabled = cuda;
+                        state.save_preferences();
+                    }
+                    Err(error) => state.cuda_error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn setup(&mut self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
@@ -195,29 +293,6 @@ impl Studio {
             "Thư viện ONNX Runtime và SEA G2P được cài riêng. Xem README để biết cách thiết lập.",
             "ONNX Runtime and Turbo’s G2P library are installed separately. See the README.",
         )));
-        let mut theme_buttons = h_flex().gap_2().flex_wrap();
-        for (index, (theme, label)) in [
-            (Appearance::System, self.tr("Hệ thống", "System")),
-            (Appearance::Light, self.tr("Sáng", "Light")),
-            (Appearance::Dark, self.tr("Tối", "Dark")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let button = Button::new(("settings-theme", index))
-                .label(label)
-                .on_click(cx.listener(move |s, _, window, cx| {
-                    s.appearance = theme;
-                    appearance::apply(theme, window, cx);
-                    s.save_preferences();
-                    cx.notify();
-                }));
-            theme_buttons = theme_buttons.child(if self.appearance == theme {
-                button.primary()
-            } else {
-                button.outline()
-            });
-        }
         let settings = v_flex()
             .gap_2()
             .child(
@@ -226,34 +301,15 @@ impl Studio {
                     .font_semibold()
                     .child(self.tr("Giao diện", "Appearance")),
             )
-            .child(theme_buttons)
+            .child(h_flex().child(self.appearance_control("settings-theme", cx)))
             .child(
                 div()
                     .text_sm()
                     .font_semibold()
-                    .child(self.tr("Ngôn ngữ", "Language")),
+                    .child(self.tr("Ngôn ngữ giao diện", "Interface language")),
             )
-            .child(
-                h_flex().gap_2().flex_wrap().children(
-                    [(false, "Tiếng Việt"), (true, "English")]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (english, label))| {
-                            let button = Button::new(("settings-language", index))
-                                .label(label)
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.english = english;
-                                    s.save_preferences();
-                                    cx.notify();
-                                }));
-                            if self.english == english {
-                                button.primary()
-                            } else {
-                                button.outline()
-                            }
-                        }),
-                ),
-            );
+            .child(h_flex().child(self.interface_language_control("settings-language", false, cx)))
+            .child(self.compute_device_controls(cx));
         workspace::split(
             wide,
             4.,

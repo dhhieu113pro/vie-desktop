@@ -1,26 +1,286 @@
 use super::*;
+use gpui_kit::component::{
+    Selectable,
+    menu::{DropdownMenu, PopupMenuItem},
+    progress::Progress,
+};
+
+pub(super) enum CueDraft {
+    New,
+    Edit(usize),
+}
+
+const FILMSTRIP_PIXELS_PER_MS: f32 = 0.045;
+const TIMELINE_LABEL_WIDTH: f32 = 52.;
+
+fn active_cue(cues: &[subtitles::Cue], position: u64) -> Option<usize> {
+    cues.iter()
+        .take_while(|cue| cue.start_ms <= position)
+        .position(|cue| position < cue.end_ms)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DubInspector {
+    Video,
+    Transcript,
+    Translate,
+    Dub,
+    Review,
+}
 
 impl Studio {
     pub(super) fn subtitle_page(
         &mut self,
-        wide: bool,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let source = self.subtitle_text.read(cx).value();
         let parsed = subtitles::parse(&source);
         let count = parsed.as_ref().map_or(0, Vec::len);
-        let enabled = !self.busy && count > 0 && self.worker.is_some() && self.store.is_some();
+        let editing = self.subtitle_cue_draft.is_some();
+        let translated = self.dub_original_transcript.is_some();
+        let reviewed = self.dub_reviewed_text.as_ref() == Some(&source);
+        let enabled = !self.busy
+            && !editing
+            && count > 0
+            && self.worker.is_some()
+            && self.store.is_some()
+            && self.dub_ready_to_generate(cx);
+        let cues = parsed.as_deref().unwrap_or_default();
+        let show_source = self.subtitle_show_source || parsed.is_err();
+        let show_list = !show_source && self.dub_timeline_list && !cues.is_empty();
+        let active = active_cue(cues, self.dub_player.position_ms);
+        let border = cx.theme().border;
+        let show_rail = viewport.width >= px(1050.);
+        let compact = viewport.height < px(640.);
+        let inspector_width = (viewport.width * 0.27).clamp(px(210.), px(300.));
+        let title = self
+            .dub_source_name()
+            .unwrap_or_else(|| self.tr("Dự án mới", "New project").into());
         let mut view = v_flex()
-            .gap_4()
-            .child(div().text_sm().text_color(muted).child(self.tr(
-                "Dán hoặc mở SRT/WebVTT. Vie giữ mốc bắt đầu nếu có thể, dịch câu chồng nhau và xuất mốc thực tế.",
-                "Paste or open SRT/WebVTT. Vie preserves start times where possible, shifts overlaps, and exports adjusted cues.",
-            )))
-            .child(Button::new("open-srt").outline().label(self.tr("Mở SRT/WebVTT…", "Open SRT/WebVTT…"))
-                .on_click(cx.listener(|state, _, window, cx| state.import_srt(window, cx))))
-            .child(Textarea::new(&self.subtitle_text).h(px(250.)))
-            ;
+            .gap_2()
+            .when(show_list, |view| view.h_full().min_h_0())
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_semibold()
+                            .child(self.tr("Mốc phụ đề", "Cue timeline")),
+                    )
+                    .when(!compact, |toolbar| {
+                        toolbar.child(
+                            Button::new("open-srt")
+                                .outline()
+                                .label(self.tr("Nhập phụ đề…", "Import subtitles…"))
+                                .disabled(self.busy || editing)
+                                .on_click(
+                                    cx.listener(|state, _, window, cx| {
+                                        state.import_srt(window, cx)
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        Button::new("dub-timeline-mode")
+                            .when(compact, |button| button.h(px(27.)).px_2().text_xs())
+                            .ghost()
+                            .selected(self.dub_timeline_list)
+                            .label(if self.dub_timeline_list {
+                                self.tr("Dòng thời gian", "Filmstrip")
+                            } else {
+                                self.tr("Danh sách", "Cue list")
+                            })
+                            .disabled(show_source)
+                            .on_click(cx.listener(|state, _, _, cx| {
+                                state.dub_timeline_list = !state.dub_timeline_list;
+                                state.follow_dub_playhead(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dub-timeline-fit")
+                            .when(compact, |button| button.h(px(27.)).px_2().text_xs())
+                            .ghost()
+                            .selected(self.dub_timeline_fit)
+                            .label(self.tr("Vừa khung", "Fit"))
+                            .disabled(show_source || self.dub_timeline_list)
+                            .on_click(cx.listener(|state, _, _, cx| {
+                                state.dub_timeline_fit = !state.dub_timeline_fit;
+                                state.dub_filmstrip_scroll.set_offset(point(px(0.), px(0.)));
+                                state.follow_dub_playhead(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dub-source-text")
+                            .when(compact, |button| button.h(px(27.)).px_2().text_xs())
+                            .ghost()
+                            .selected(show_source)
+                            .label(self.tr("Văn bản SRT", "Subtitle text"))
+                            .disabled(editing || parsed.is_err())
+                            .on_click(cx.listener(|state, _, _, cx| {
+                                state.subtitle_show_source = !state.subtitle_show_source;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dub-add-cue")
+                            .when(compact, |button| button.h(px(27.)).px_2().text_xs())
+                            .outline()
+                            .label(self.tr("Thêm câu", "Add cue"))
+                            .disabled(
+                                self.busy || editing || show_source || count >= subtitles::MAX_CUES,
+                            )
+                            .on_click(cx.listener(|state, _, window, cx| {
+                                state.edit_dub_cue(CueDraft::New, window, cx)
+                            })),
+                    ),
+            );
+        if show_source {
+            view = view.child(
+                Textarea::new(&self.subtitle_text)
+                    .h(px(200.))
+                    .disabled(self.busy),
+            );
+        } else if !self.dub_timeline_list || cues.is_empty() {
+            let track_width = viewport.width
+                - inspector_width
+                - px(if show_rail { 176. } else { 0. })
+                - px(TIMELINE_LABEL_WIDTH + 17.);
+            view = view.child(self.dub_filmstrip(cues, compact, track_width, cx));
+        } else {
+            view = view.child(
+                v_flex()
+                    .id("dub-cue-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.dub_cue_list_scroll)
+                    .gap_1()
+                    .children(cues.iter().enumerate().map(|(index, cue)| {
+                        let timing = format!(
+                            "{} – {}",
+                            subtitles::stamp(cue.start_ms),
+                            subtitles::stamp(cue.end_ms)
+                        );
+                        let playing = active == Some(index);
+                        let color = if playing { cx.theme().foreground } else { muted };
+                        Button::new(("dub-cue", index))
+                            .ghost()
+                            .w_full()
+                            .selected(playing || matches!(self.subtitle_cue_draft, Some(CueDraft::Edit(current)) if current == index))
+                            .disabled(self.busy || editing)
+                            .accessibility_label(format!("{timing} {}", cue.text))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(color)
+                                            .flex_shrink_0()
+                                            .child(timing),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().truncate().text_color(color).child(cue.text.clone()),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |state, _, window, cx| {
+                                state.edit_dub_cue(CueDraft::Edit(index), window, cx);
+                            }))
+                    })),
+            );
+        }
+        let cue_editor = self.subtitle_cue_draft.as_ref().map(|draft| {
+            let original = match (draft, self.dub_original_transcript.as_ref()) {
+                (CueDraft::Edit(index), Some(text)) => cues.get(*index).and_then(|current| {
+                    subtitles::parse(text)
+                        .ok()?
+                        .into_iter()
+                        .find(|cue| cue.start_ms == current.start_ms)
+                        .map(|cue| cue.text)
+                }),
+                _ => None,
+            };
+            v_flex()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(border)
+                .children(original.map(|text| {
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(self.tr("Lời thoại gốc", "Original cue")),
+                        )
+                        .child(div().text_sm().child(text))
+                }))
+                .child(div().text_sm().font_semibold().child(self.tr(
+                    "Mốc bắt đầu --> kết thúc, sau đó là lời thoại",
+                    "Start --> end time, followed by the spoken text",
+                )))
+                .child(Textarea::new(&self.subtitle_cue_text).h(px(115.)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .children(match draft {
+                            CueDraft::Edit(index) if self.dub_source.is_some() => {
+                                cues.get(*index).map(|cue| {
+                                    let (start, end) = (cue.start_ms, cue.end_ms);
+                                    Button::new("dub-play-cue")
+                                        .outline()
+                                        .label(self.tr("Phát câu", "Play cue"))
+                                        .on_click(cx.listener(move |state, _, window, cx| {
+                                            state.play_dub_cue(start, end, window, cx);
+                                        }))
+                                })
+                            }
+                            _ => None,
+                        })
+                        .child(
+                            Button::new("dub-save-cue")
+                                .primary()
+                                .label(self.tr("Lưu câu", "Save cue"))
+                                .on_click(cx.listener(|state, _, window, cx| {
+                                    state.save_dub_cue(false, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("dub-delete-cue")
+                                .outline()
+                                .label(self.tr("Xóa câu", "Delete cue"))
+                                .disabled(matches!(draft, CueDraft::New))
+                                .on_click(cx.listener(|state, _, window, cx| {
+                                    state.save_dub_cue(true, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("dub-cancel-cue")
+                                .ghost()
+                                .label(self.tr("Hủy chỉnh sửa", "Cancel edit"))
+                                .on_click(cx.listener(|state, _, _, cx| {
+                                    state.subtitle_cue_draft = None;
+                                    state.message = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+        let import_subtitles = Button::new("dub-inspector-import-srt")
+            .outline()
+            .label(self.tr("Mở SRT/WebVTT…", "Import SRT/WebVTT…"))
+            .disabled(self.busy || editing)
+            .on_click(cx.listener(|state, _, window, cx| state.import_srt(window, cx)));
         let mut controls = v_flex()
             .gap_3()
             .child(div().text_sm().text_color(muted).child(format!(
@@ -28,6 +288,26 @@ impl Studio {
                 self.tr("Câu phụ đề", "Cues"),
                 self.engine.label()
             )))
+            .when(translated && !reviewed, |controls| {
+                controls.child(div().text_sm().text_color(muted).child(self.tr(
+                    "Xem lại phụ đề tiếng Việt trước khi lồng tiếng.",
+                    "Review the Vietnamese cues before dubbing.",
+                )))
+            })
+            .when(self.dub_speech_language().is_none(), |controls| {
+                let hint = if translated {
+                    self.tr(
+                        "Chọn bộ máy hỗ trợ tiếng Việt.",
+                        "Choose a speech engine that supports Vietnamese.",
+                    )
+                } else {
+                    self.tr(
+                        "Hãy dịch phụ đề hoặc chọn bộ máy hỗ trợ ngôn ngữ gốc.",
+                        "Translate the captions or choose an engine that supports their language.",
+                    )
+                };
+                controls.child(div().text_sm().text_color(muted).child(hint))
+            })
             .child(
                 h_flex()
                     .gap_3()
@@ -71,35 +351,868 @@ impl Studio {
                 p.complete.load(Ordering::Relaxed)
             )));
         }
+        let tabs = h_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .flex_wrap()
+            .px_2()
+            .py_1()
+            .children(
+                [
+                    (DubInspector::Video, self.tr("Video", "Video")),
+                    (DubInspector::Transcript, self.tr("Phụ đề", "Transcript")),
+                    (DubInspector::Translate, self.tr("Dịch", "Translate")),
+                    (DubInspector::Review, self.tr("Duyệt", "Review")),
+                    (DubInspector::Dub, self.tr("Giọng", "Dub")),
+                ]
+                .into_iter()
+                .map(|(tab, label)| {
+                    Button::new(("dub-tab", tab as usize))
+                        .ghost()
+                        .label(label)
+                        .selected(self.dub_inspector == tab)
+                        .on_click(cx.listener(move |state, _, _, cx| {
+                            state.dub_inspector = tab;
+                            cx.notify();
+                        }))
+                }),
+            );
+        let panel = match self.dub_inspector {
+            DubInspector::Video => v_flex()
+                .gap_3()
+                .child(self.video_source_controls(cx))
+                .when(!show_rail, |panel| panel.child(self.dub_project_takes(cx)))
+                .into_any_element(),
+            DubInspector::Transcript => v_flex()
+                .gap_3()
+                .child(import_subtitles)
+                .children(cue_editor)
+                .into_any_element(),
+            DubInspector::Review => self
+                .dub_review_panel(translated, reviewed, editing, count, cx)
+                .children(cue_editor)
+                .into_any_element(),
+            DubInspector::Translate => self.dub_translate_panel(count, cx).into_any_element(),
+            DubInspector::Dub => self.inline_voice(Page::Subtitles, cx).into_any_element(),
+        };
         let inspector = v_flex()
+            .w(inspector_width)
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .min_w_0()
+            .border_l_1()
+            .border_color(border)
+            .child(tabs)
+            .child(
+                div()
+                    .id("dub-inspector-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap_3()
+                            .p_3()
+                            .child(panel)
+                            .children(self.dub_ai_progress(cx))
+                            .child(
+                                div()
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .pt_3()
+                                    .child(controls),
+                            )
+                            .child(self.video_export_controls(cx)),
+                    ),
+            );
+        let center = v_flex()
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .min_w_0()
+            .child(self.dub_video_player(cx))
+            .child(
+                div()
+                    .id("dub-timeline-pane")
+                    .flex_shrink_0()
+                    .when(show_list, |pane| {
+                        pane.h(relative(if compact { 0.48 } else { 0.40 }))
+                    })
+                    .when(!show_list, |pane| {
+                        pane.max_h(relative(if compact { 0.48 } else { 0.40 }))
+                            .overflow_y_scroll()
+                    })
+                    .border_t_1()
+                    .border_color(border)
+                    .p_2()
+                    .child(view),
+            );
+        let panes = h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .children(show_rail.then(|| self.dub_project_rail(title.clone(), cx)))
+            .child(center)
+            .child(inspector);
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .w_full()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        Button::new("dub-exit")
+                            .ghost()
+                            .label(self.tr("← Trang chính", "← Studio"))
+                            .on_click(cx.listener(|state, _, window, cx| {
+                                state.audition.stop();
+                                state.stop_dub_player(window);
+                                state.page = Page::Studio;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .font_semibold()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        Button::new("dub-import-video")
+                            .primary()
+                            .disabled(self.busy || self.dub_choosing || self.dub_download.is_some())
+                            .label(self.tr("Nhập video…", "Import video…"))
+                            .on_click(cx.listener(|state, _, window, cx| {
+                                state.open_dub_import(window, cx)
+                            })),
+                    ),
+            )
+            .child(self.dub_workflow(count, cx))
+            .child(panes)
+    }
+
+    fn dub_workflow(&self, count: usize, cx: &App) -> impl IntoElement + use<> {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let accent = rgb(0x587cd8);
+        let has_take = self
+            .selected
+            .as_ref()
+            .is_some_and(|take| take.has_subtitles);
+        h_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(border)
+            .children(
+                [
+                    (
+                        self.tr("Video nguồn", "Source video"),
+                        self.dub_source.is_some(),
+                    ),
+                    (self.tr("Phụ đề", "Captions"), count > 0),
+                    (
+                        self.tr("Dịch", "Translate"),
+                        self.dub_original_transcript.is_some(),
+                    ),
+                    (self.tr("Đã duyệt", "Reviewed"), self.dub_is_reviewed(cx)),
+                    (self.tr("Lồng tiếng", "Dubbing"), has_take),
+                ]
+                .into_iter()
+                .map(|(label, complete)| {
+                    v_flex()
+                        .flex_1()
+                        .gap_1()
+                        .child(div().h(px(3.)).rounded_full().bg(if complete {
+                            Hsla::from(accent)
+                        } else {
+                            border
+                        }))
+                        .child(div().text_xs().text_color(muted).child(label))
+                }),
+            )
+    }
+
+    fn dub_project_rail(&self, title: String, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let border = cx.theme().border;
+        v_flex()
+            .w(px(176.))
+            .h_full()
+            .min_h_0()
+            .flex_shrink_0()
             .gap_3()
-            .child(workspace::panel(
-                "dub-voice-panel",
-                self.tr("Giọng & tiến độ", "Voice and progress"),
-                controls,
-                cx,
+            .p_3()
+            .border_r_1()
+            .border_color(border)
+            .child(div().font_semibold().child(self.tr("Dự án", "Project")))
+            .child(
+                div()
+                    .rounded_md()
+                    .bg(cx.theme().muted)
+                    .p_2()
+                    .text_sm()
+                    .truncate()
+                    .child(title),
+            )
+            .child(self.dub_project_takes(cx))
+    }
+
+    fn dub_project_takes(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let take_id = self.selected.as_ref().map(|take| take.id.as_str());
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(self.tr("Các bản lồng tiếng", "Dubbed takes")),
+            )
+            .child(
+                div()
+                    .id("dub-project-takes")
+                    .max_h(px(300.))
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex().gap_1().children(
+                            self.takes
+                                .iter()
+                                .filter(|take| take.has_subtitles)
+                                .enumerate()
+                                .map(|(index, take)| {
+                                    let current = take_id == Some(&take.id);
+                                    let take = take.clone();
+                                    Button::new(("dub-take", index))
+                                        .ghost()
+                                        .w_full()
+                                        .selected(current)
+                                        .accessibility_label(take.excerpt.clone())
+                                        .child(
+                                            div().min_w_0().truncate().child(take.excerpt.clone()),
+                                        )
+                                        .on_click(cx.listener(move |state, _, _, cx| {
+                                            state.select(take.clone(), cx);
+                                            state.refresh_dub_take();
+                                        }))
+                                }),
+                        ),
+                    ),
+            )
+    }
+
+    pub(super) fn follow_dub_playhead(&self, cx: &App) {
+        if self.subtitle_show_source {
+            return;
+        }
+        let position = self.dub_player.position_ms;
+        if self.dub_timeline_list {
+            if let Ok(cues) = subtitles::parse(&self.subtitle_text.read(cx).value())
+                && let Some(index) = active_cue(&cues, position)
+            {
+                self.dub_cue_list_scroll.scroll_to_item(index);
+            }
+        } else if !self.dub_timeline_fit {
+            let scroll = &self.dub_filmstrip_scroll;
+            let offset = scroll.offset();
+            let width = scroll.bounds().size.width;
+            if width > px(0.) {
+                let playhead = px(position as f32 * FILMSTRIP_PIXELS_PER_MS);
+                let visible = playhead + offset.x;
+                if visible < px(0.) || visible > width * 0.75 {
+                    let anchor = if visible < px(0.) { 0.30 } else { 0.75 };
+                    scroll.set_offset(point(
+                        (width * anchor - playhead).clamp(-scroll.max_offset().x, px(0.)),
+                        offset.y,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn dub_filmstrip(
+        &self,
+        cues: &[subtitles::Cue],
+        compact: bool,
+        track_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let editing = self.subtitle_cue_draft.is_some();
+        let video_end = self
+            .dub_preview
+            .as_ref()
+            .and_then(|value| value.as_ref().ok())
+            .map_or(0, |preview| preview.duration_ms);
+        let end = cues
+            .iter()
+            .map(|cue| cue.end_ms)
+            .max()
+            .unwrap_or(0)
+            .max(video_end)
+            .max(1_000);
+        let step = if self.dub_timeline_fit {
+            end.div_ceil(4)
+        } else {
+            5_000
+        };
+        let width = if self.dub_timeline_fit {
+            f32::from(track_width).max(1.)
+        } else {
+            (end as f32 * FILMSTRIP_PIXELS_PER_MS + 22.).max(480.)
+        };
+        let position = |time| {
+            if self.dub_timeline_fit {
+                time as f32 * width / end as f32
+            } else {
+                time as f32 * FILMSTRIP_PIXELS_PER_MS
+            }
+        };
+        let ruler_height = if compact { 19. } else { 24. };
+        let video_height = if compact { 20. } else { 30. };
+        let cue_height = if compact { 19. } else { 27. };
+        let cue_gap = if compact { 3. } else { 5. };
+        let cues_top = ruler_height + video_height + cue_gap;
+        let cue_row = |index| cues_top + (index % 2) as f32 * (cue_height + cue_gap);
+        let lane_height = cue_row(1) + cue_height + cue_gap;
+        let active = match self.subtitle_cue_draft {
+            Some(CueDraft::Edit(index)) => cues.get(index).map(|cue| cue.start_ms),
+            _ => None,
+        };
+        h_flex()
+            .items_start()
+            .child(
+                v_flex()
+                    .w(px(TIMELINE_LABEL_WIDTH))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(div().h(px(ruler_height)).border_b_1().border_color(border))
+                    .child(div().h(px(video_height)).child(self.tr("Video", "Video")))
+                    .child(div().pt_1().child(self.tr("Câu", "Cues"))),
+            )
+            .child(
+                div()
+                    .id("dub-filmstrip-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.dub_filmstrip_scroll)
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(width))
+                            .h(px(lane_height))
+                            .bg(cx.theme().muted)
+                            .children((0..=end / step).map(|index| {
+                                let time = index * step;
+                                Button::new(("dub-tick", time))
+                                    .ghost()
+                                    .absolute()
+                                    .left(px(position(time)))
+                                    .top_0()
+                                    .h(px(ruler_height))
+                                    .px_1()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .label(subtitles::stamp(time)[..8].to_owned())
+                                    .disabled(video_end == 0)
+                                    .on_click(cx.listener(move |state, _, window, cx| {
+                                        state.seek_dub_player(
+                                            time,
+                                            state.dub_player.is_playing(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(ruler_height + 2.))
+                                    .w_full()
+                                    .h(px(video_height - 3.))
+                                    .border_y_1()
+                                    .border_color(border),
+                            )
+                            .children((video_end > 0).then(|| {
+                                div()
+                                    .absolute()
+                                    .top(px(ruler_height + 4.))
+                                    .w(px(position(video_end)))
+                                    .h(px(video_height - 7.))
+                                    .bg(rgb(0x374252))
+                                    .px_2()
+                                    .text_xs()
+                                    .text_color(rgb(0xe4edf9))
+                                    .child(self.tr("Nguồn", "Source"))
+                            }))
+                            .children(cues.iter().enumerate().map(|(index, cue)| {
+                                let width =
+                                    (position(cue.end_ms) - position(cue.start_ms) - 2.).max(3.);
+                                div()
+                                    .absolute()
+                                    .top(px(cue_row(index)))
+                                    .left(px(position(cue.start_ms)))
+                                    .w(px(width))
+                                    .h(px(cue_height))
+                                    .overflow_hidden()
+                                    .rounded_md()
+                                    .bg(rgb(if active == Some(cue.start_ms) {
+                                        0x234388
+                                    } else {
+                                        0x375eb1
+                                    }))
+                                    .child(
+                                        Button::new(("dub-cue", index))
+                                            .ghost()
+                                            .size_full()
+                                            .px_1()
+                                            .disabled(self.busy || editing)
+                                            .accessibility_label(format!(
+                                                "{} {}",
+                                                subtitles::stamp(cue.start_ms),
+                                                cue.text
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0xffffff))
+                                                    .truncate()
+                                                    .child(cue.text.clone()),
+                                            )
+                                            .on_click(cx.listener(move |state, _, window, cx| {
+                                                state.edit_dub_cue(
+                                                    CueDraft::Edit(index),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(position(self.dub_player.position_ms.min(end))))
+                                    .top_0()
+                                    .h_full()
+                                    .w(px(1.))
+                                    .bg(rgb(0xe27477)),
+                            ),
+                    ),
+            )
+    }
+
+    fn edit_dub_cue(&mut self, draft: CueDraft, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.subtitle_text.read(cx).value();
+        let Ok(cues) = subtitles::parse(&source) else {
+            return;
+        };
+        let value = match draft {
+            CueDraft::New => {
+                let start = cues.iter().map(|cue| cue.end_ms).max().unwrap_or(0);
+                let start = start.min(subtitles::MAX_MS - 1);
+                let end = (start + 2000).min(subtitles::MAX_MS);
+                format!(
+                    "{} --> {}\n",
+                    subtitles::stamp(start),
+                    subtitles::stamp(end)
+                )
+            }
+            CueDraft::Edit(index) => {
+                let Some(cue) = cues.get(index) else {
+                    return;
+                };
+                self.seek_dub_player(cue.start_ms, false, window, cx);
+                format!(
+                    "{} --> {}\n{}",
+                    subtitles::stamp(cue.start_ms),
+                    subtitles::stamp(cue.end_ms),
+                    cue.text
+                )
+            }
+        };
+        self.subtitle_show_source = false;
+        if self.dub_inspector != DubInspector::Review {
+            self.dub_inspector = DubInspector::Transcript;
+        }
+        self.subtitle_cue_draft = Some(draft);
+        self.subtitle_cue_text
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        cx.notify();
+    }
+
+    fn save_dub_cue(&mut self, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| -> Result<String> {
+            let mut cues = subtitles::parse(&self.subtitle_text.read(cx).value())?;
+            let Some(draft) = &self.subtitle_cue_draft else {
+                anyhow::bail!("Open a cue first.");
+            };
+            if delete {
+                let CueDraft::Edit(index) = *draft else {
+                    anyhow::bail!("The cue has not been added yet.");
+                };
+                anyhow::ensure!(index < cues.len(), "The cue no longer exists.");
+                cues.remove(index);
+            } else {
+                let edited = subtitles::parse(&self.subtitle_cue_text.read(cx).value())?;
+                let [cue]: [subtitles::Cue; 1] = edited
+                    .try_into()
+                    .map_err(|_| anyhow!("Enter one cue with its time range and text."))?;
+                match *draft {
+                    CueDraft::New => {
+                        anyhow::ensure!(
+                            cues.len() < subtitles::MAX_CUES,
+                            "The cue limit has been reached."
+                        );
+                        cues.push(cue);
+                    }
+                    CueDraft::Edit(index) => {
+                        *cues
+                            .get_mut(index)
+                            .ok_or_else(|| anyhow!("The cue no longer exists."))? = cue;
+                    }
+                }
+                cues.sort_by_key(|cue| cue.start_ms);
+            }
+            Ok(subtitles::srt(&cues))
+        })();
+        match result {
+            Ok(value) => {
+                self.subtitle_text
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+                self.subtitle_cue_draft = None;
+                self.message = None;
+            }
+            Err(error) => self.message = Some(format!("{error:#}")),
+        }
+        cx.notify();
+    }
+
+    fn dub_is_reviewed(&self, cx: &App) -> bool {
+        self.dub_reviewed_text.as_ref() == Some(&self.subtitle_text.read(cx).value())
+    }
+
+    fn dub_ready_to_generate(&self, cx: &App) -> bool {
+        self.dub_speech_language().is_some()
+            && (self.dub_original_transcript.is_none() || self.dub_is_reviewed(cx))
+    }
+
+    fn dub_speech_language(&self) -> Option<&'static str> {
+        let target = if self.dub_original_transcript.is_some() {
+            "vi"
+        } else if let Some(source) = self.dub_caption_language.as_deref() {
+            source
+        } else {
+            return Some(self.language);
+        };
+        let target = target.split('-').next().unwrap_or_default();
+        let matches = |code: &str| {
+            code.split('-')
+                .next()
+                .is_some_and(|base| base.eq_ignore_ascii_case(target))
+        };
+        if matches(self.language) {
+            Some(self.language)
+        } else {
+            self.engine
+                .languages()
+                .iter()
+                .find(|language| matches(language.code))
+                .map(|language| language.code)
+        }
+    }
+
+    fn dub_translate_panel(
+        &self,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let studio = cx.entity().downgrade();
+        let uses_api = self.dub_translation_uses_api;
+        let google = self.tr("Google Dịch (trực tuyến)", "Google Translate (online)");
+        let api = self.tr("Nhà cung cấp AI (ezRouter)", "AI provider (ezRouter)");
+        let muted = cx.theme().muted_foreground;
+        v_flex().gap_3()
+            .child(div().font_semibold().child(self.tr("Dịch sang tiếng Việt", "Translate to Vietnamese")))
+            .child(Button::new("dub-translator").outline().dropdown_caret(true)
+                .label(if uses_api { api } else { google })
+                .disabled(self.busy)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (use_api, label) in [(false, google), (true, api)] {
+                        let studio = studio.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(uses_api == use_api)
+                            .on_click(move |_, _, cx| {
+                                let _ = studio.update(cx, |state, cx| {
+                                    state.dub_translation_uses_api = use_api;
+                                    cx.notify();
+                                });
+                            }));
+                    }
+                    menu
+                }))
+            .when(uses_api, |panel| panel.child(self.dub_ai_provider("dub-translation-provider", cx)))
+            .child(div().text_sm().text_color(muted).child(self.tr(
+                "Dịch vụ đã chọn nhận lời thoại. Mốc thời gian và lời gốc được giữ lại.",
+                "The selected service receives the cue text. Timing and original text are preserved.",
+            )))
+            .child(Button::new("dub-translate").primary().label(self.tr("Dịch phụ đề", "Translate cues"))
+                .disabled(self.busy || self.dub_download.is_some() || self.subtitle_cue_draft.is_some() || count == 0 || (uses_api && !self.ai_profiles.has_selection()))
+                .on_click(cx.listener(|state, _, window, cx| state.start_dub_ai(false, window, cx))))
+            .when(self.dub_original_transcript.is_some(), |panel| panel.child(
+                Button::new("dub-review-cues").outline().label(self.tr("Xem lại phụ đề đã dịch", "Review translated cues"))
+                    .on_click(cx.listener(|state, _, _, cx| {
+                        state.dub_inspector = DubInspector::Review;
+                        cx.notify();
+                    })),
             ))
-            .child(workspace::panel(
-                "dub-export-panel",
-                self.tr("Xuất video", "Video export"),
-                self.video_export_controls(cx),
-                cx,
-            ));
-        let source = v_flex()
-            .gap_3()
-            .child(workspace::panel(
-                "dub-source-panel",
-                self.tr("Video nguồn", "Source video"),
-                self.video_source_controls(cx),
-                cx,
-            ))
-            .child(workspace::panel(
-                "dub-cues-panel",
-                self.tr("Phụ đề", "Subtitle cues"),
-                view,
-                cx,
-            ));
-        workspace::split(wide, 7., source, inspector)
+    }
+
+    fn dub_review_panel(
+        &self,
+        translated: bool,
+        reviewed: bool,
+        editing: bool,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let muted = cx.theme().muted_foreground;
+        if !translated {
+            return v_flex()
+                .gap_3()
+                .child(div().text_sm().text_color(muted).child(self.tr(
+                    "Dịch phụ đề để xem lại bản tiếng Việt.",
+                    "Translate the cues to start reviewing the Vietnamese draft.",
+                )))
+                .child(
+                    Button::new("dub-review-translate")
+                        .outline()
+                        .label(self.tr("Mở bước dịch", "Go to Translate"))
+                        .on_click(cx.listener(|state, _, _, cx| {
+                            state.dub_inspector = DubInspector::Translate;
+                            cx.notify();
+                        })),
+                );
+        }
+
+        v_flex().gap_3()
+            .child(self.dub_ai_provider("dub-review-provider", cx))
+            .child(div().text_sm().text_color(muted).child(self.tr(
+                "AI so sánh lời gốc với bản dịch và tự sửa phụ đề tiếng Việt.",
+                "AI compares the original and translated text and applies corrections to the Vietnamese cues.",
+            )))
+            .child(Button::new("dub-ai-review").primary()
+                .label(self.tr("Duyệt bằng AI", "Review with AI"))
+                .disabled(self.busy || editing || count == 0 || !self.ai_profiles.has_selection())
+                .on_click(cx.listener(|state, _, window, cx| state.start_dub_ai(true, window, cx))))
+            .child(Button::new("dub-mark-reviewed").outline()
+                .label(if reviewed {
+                    self.tr("Đã duyệt", "Reviewed")
+                } else {
+                    self.tr("Đánh dấu đã duyệt", "Mark reviewed")
+                })
+                .disabled(self.busy || editing || count == 0 || reviewed)
+                .on_click(cx.listener(|state, _, _, cx| {
+                    state.dub_reviewed_text = Some(state.subtitle_text.read(cx).value());
+                    cx.notify();
+                })))
+    }
+
+    fn dub_ai_provider(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        v_flex()
+            .gap_2()
+            .child(self.ai_provider_picker(id, cx))
+            .child(
+                Button::new((id, 1usize))
+                    .ghost()
+                    .label(self.tr("Quản lý nhà cung cấp AI…", "Manage AI providers…"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|state, _, _, cx| state.open_ai_providers(cx))),
+            )
+    }
+
+    fn dub_ai_progress(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.dub_translation_progress
+            .as_ref()
+            .map(|(progress, count)| {
+                let finished = progress.complete.load(Ordering::Relaxed);
+                let percent = (finished * 100 / count) as f32;
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("{finished}/{count} · {percent:.0}%")),
+                    )
+                    .child(
+                        Progress::new("dub-translation-progress")
+                            .value(percent)
+                            .accessibility_label(
+                                self.tr("Tiến độ phụ đề", "Subtitle processing progress"),
+                            ),
+                    )
+                    .child(
+                        Button::new("dub-translation-cancel")
+                            .ghost()
+                            .label(self.tr("Hủy", "Cancel"))
+                            .disabled(progress.cancelled.load(Ordering::Relaxed))
+                            .on_click(cx.listener(|state, _, _, cx| {
+                                if let Some((progress, _)) = &state.dub_translation_progress {
+                                    progress.cancelled.store(true, Ordering::Relaxed);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            })
+    }
+
+    fn start_dub_ai(&mut self, review: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.busy || self.dub_download.is_some() || self.subtitle_cue_draft.is_some() {
+            return;
+        }
+        let current = self.subtitle_text.read(cx).value().to_string();
+        let original = self
+            .dub_original_transcript
+            .clone()
+            .unwrap_or_else(|| current.clone());
+        let input = if review { &current } else { &original };
+        let Ok(cues) = subtitles::parse(input) else {
+            return;
+        };
+        if cues.is_empty() {
+            return;
+        }
+        let work = if review {
+            let Some(source) = &self.dub_original_transcript else {
+                return;
+            };
+            let Ok(source) = subtitles::parse(source) else {
+                return;
+            };
+            dub_translation::Work::Review(source)
+        } else {
+            dub_translation::Work::Translate
+        };
+        let provider = if review || self.dub_translation_uses_api {
+            match self.ai_profiles.route() {
+                Ok(route) => dub_translation::Provider::Routed(route),
+                Err(error) => {
+                    self.message = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            dub_translation::Provider::Google
+        };
+        let progress = Arc::new(dialogue::Progress::default());
+        self.dub_translation_progress = Some((progress.clone(), cues.len()));
+        self.busy = true;
+        self.message = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let worker_progress = progress.clone();
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { dub_translation::process(cues, provider, work, &worker_progress) },
+                )
+                .await;
+            let _ = this.update_in(cx, |state, window, cx| {
+                state.busy = false;
+                state.dub_translation_progress = None;
+                if progress.cancelled.load(Ordering::Relaxed) {
+                    state.message = Some(
+                        state
+                            .tr("Đã hủy xử lý phụ đề.", "Subtitle processing cancelled.")
+                            .into(),
+                    );
+                } else {
+                    match result {
+                        Ok(cues) => {
+                            state.subtitle_text.update(cx, |input, cx| {
+                                input.set_value(subtitles::srt(&cues), window, cx);
+                            });
+                            state.dub_original_transcript = Some(original);
+                            state.dub_reviewed_text =
+                                review.then(|| state.subtitle_text.read(cx).value());
+                            state.subtitle_show_source = false;
+                            state.dub_inspector = if review {
+                                DubInspector::Dub
+                            } else {
+                                DubInspector::Review
+                            };
+                            if state
+                                .selected
+                                .as_ref()
+                                .is_some_and(|take| take.has_subtitles)
+                            {
+                                state.playback = None;
+                                state.selected = None;
+                                if state.dub_player.uses_dubbed_audio() {
+                                    state.refresh_dub_take();
+                                }
+                            }
+                            state.message = Some(
+                                if review {
+                                    state.tr(
+                                        "AI đã sửa và duyệt phụ đề. Có thể lồng tiếng.",
+                                        "AI corrections approved. Ready to dub.",
+                                    )
+                                } else {
+                                    state.tr(
+                                        "Đã dịch. Hãy xem lại phụ đề.",
+                                        "Translation ready. Review the Vietnamese cues.",
+                                    )
+                                }
+                                .into(),
+                            );
+                        }
+                        Err(error) => state.message = Some(format!("{error:#}")),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                if !this
+                    .update(cx, |state, cx| {
+                        if state.dub_translation_progress.is_none() {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn import_srt(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -139,10 +1252,18 @@ impl Studio {
             let _ =
                 this.update_in(cx, |state, window, cx| {
                     match result {
-                        Ok(Some(text)) if state.subtitle_text.read(cx).value() == original => {
+                        Ok(Some(text))
+                            if state.subtitle_text.read(cx).value() == original
+                                && state.subtitle_cue_draft.is_none()
+                                && !state.busy =>
+                        {
                             state
                                 .subtitle_text
                                 .update(cx, |input, cx| input.set_value(text, window, cx));
+                            state.subtitle_show_source = false;
+                            state.dub_original_transcript = None;
+                            state.dub_caption_language = None;
+                            state.dub_reviewed_text = None;
                             state.message = None;
                         }
                         Ok(Some(_)) => state.message = Some(
@@ -163,7 +1284,11 @@ impl Studio {
     }
 
     fn run_srt(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.store.is_none() {
+        if self.busy
+            || self.subtitle_cue_draft.is_some()
+            || self.store.is_none()
+            || !self.dub_ready_to_generate(cx)
+        {
             return;
         }
         let Some(worker) = self.worker.as_ref() else {
@@ -176,10 +1301,17 @@ impl Studio {
         let Some(first) = cues.first() else {
             return;
         };
+        let Some(language) = self.dub_speech_language() else {
+            return;
+        };
         let request = Request {
             engine: self.engine,
-            voice: self.current_voice().to_owned(),
-            language: Some(self.language.into()),
+            voice: if language == self.language {
+                self.current_voice().to_owned()
+            } else {
+                voice_catalog::voice_for_language(self.engine, self.voice, language).to_owned()
+            },
+            language: Some(language.into()),
             speed: self.speed as f32 / 100.0,
             text: first.text.clone(),
         };
@@ -217,6 +1349,7 @@ impl Studio {
                         state.playback = None;
                         state.selected = Some(take.clone());
                         state.takes.insert(0, take);
+                        state.refresh_dub_take();
                         state.message =
                             Some(state.tr("Đã lưu WAV và SRT.", "WAV and SRT saved.").into());
                     }

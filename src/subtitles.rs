@@ -13,7 +13,7 @@ use crate::{
 };
 
 pub const MAX_CUES: usize = 300;
-const MAX_MS: u64 = 30 * 60 * 1000;
+pub const MAX_MS: u64 = 30 * 60 * 1000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cue {
@@ -169,7 +169,7 @@ fn plain_vtt(source: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn stamp(ms: u64) -> String {
+pub fn stamp(ms: u64) -> String {
     format!(
         "{:02}:{:02}:{:02},{:03}",
         ms / 3_600_000,
@@ -177,6 +177,22 @@ fn stamp(ms: u64) -> String {
         ms / 1000 % 60,
         ms % 1000
     )
+}
+
+pub fn srt(cues: &[Cue]) -> String {
+    let mut text = String::new();
+    for (index, cue) in cues.iter().enumerate() {
+        writeln!(
+            text,
+            "{}\n{} --> {}\n{}\n",
+            index + 1,
+            stamp(cue.start_ms),
+            stamp(cue.end_ms),
+            cue.text
+        )
+        .expect("writing to a String cannot fail");
+    }
+    text
 }
 
 pub struct Job {

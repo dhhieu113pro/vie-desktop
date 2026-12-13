@@ -161,7 +161,7 @@ fn cit_workspace_smoke() {
                     }
                     Page::Subtitles => {
                         assert_ne!(window.find("generate-srt").disabled(), Some(true));
-                        assert_ne!(window.find("choose-dub-source").disabled(), Some(true));
+                        assert_ne!(window.find("dub-import-video").disabled(), Some(true));
                         if english {
                             window.click("generate-srt", app);
                             expected_takes = 1;
@@ -201,9 +201,16 @@ fn cit_workspace_smoke() {
                         assert_ne!(window.find(("take", index)).disabled(), Some(true));
                     }
                     Page::Setup => {
-                        window.click(("settings-language", usize::from(!english)), app);
+                        window.click("settings-language", app);
+                        window.render_frame(app);
+                        window
+                            .within("popup-menu")
+                            .click(usize::from(!english), app);
                         assert_eq!(entity.read(app).english, !english);
-                        window.click(("settings-language", usize::from(english)), app);
+                        window.render_frame(app);
+                        window.click("settings-language", app);
+                        window.render_frame(app);
+                        window.within("popup-menu").click(usize::from(english), app);
                         assert_eq!(entity.read(app).english, english);
                     }
                     Page::Dialogue => {

@@ -2,7 +2,11 @@ use super::*;
 use crate::voice_catalog::{self, VoiceFilter};
 use gpui_kit::{
     assets::IconName,
-    component::{Icon, Selectable, input::Input},
+    component::{
+        Icon, Selectable,
+        input::Input,
+        menu::{DropdownMenu, PopupMenuItem},
+    },
 };
 
 impl Studio {
@@ -65,6 +69,12 @@ impl Studio {
                 "SYSTEM",
                 &[
                     (Page::Setup, "Thiết lập", "Settings", IconName::Settings),
+                    (
+                        Page::AiProviders,
+                        "Nhà cung cấp AI",
+                        "AI Providers",
+                        IconName::Layers,
+                    ),
                     (Page::About, "Giới thiệu", "About", IconName::Info),
                 ],
             ),
@@ -111,7 +121,11 @@ impl Studio {
                         .child(row)
                         .on_click(cx.listener(move |state, _, _, cx| {
                             state.audition.stop();
-                            state.page = page;
+                            if page == Page::AiProviders {
+                                state.open_ai_providers(cx);
+                            } else {
+                                state.page = page;
+                            }
                             state.language_picker_open = false;
                             cx.notify();
                         })),
@@ -122,7 +136,11 @@ impl Studio {
         navigation
     }
 
-    pub(super) fn engine_control(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn engine_control(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let studio = cx.entity().downgrade();
+        let open_state = studio.clone();
+        let selected = self.engine;
+        let manage = self.tr("Quản lý bộ máy", "Manage engines");
         Button::new("toggle-engine")
             .outline()
             .icon(IconName::Layers)
@@ -135,46 +153,135 @@ impl Studio {
                 self.engine.label()
             ))
             .disabled(self.busy)
-            .on_click(cx.listener(|state, _, _, cx| {
-                state.engine_picker_open = !state.engine_picker_open;
-                cx.notify();
-            }))
+            .dropdown_menu(move |mut menu, _, _| {
+                for engine in Engine::ALL {
+                    let studio = studio.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(engine.label())
+                            .checked(engine == selected)
+                            .on_click(move |_, window, cx| {
+                                let _ = studio.update(cx, |state, cx| {
+                                    state.set_engine(engine, window, cx);
+                                });
+                            }),
+                    );
+                }
+                let studio = studio.clone();
+                menu.separator().item(
+                    PopupMenuItem::new(manage)
+                        .icon(IconName::Settings)
+                        .on_click(move |_, _, cx| {
+                            let _ = studio.update(cx, |state, cx| {
+                                state.audition.stop();
+                                state.page = Page::Setup;
+                                cx.notify();
+                            });
+                        }),
+                )
+            })
+            .on_open_change(move |open, _, cx| {
+                let _ = open_state.update(cx, |state, cx| {
+                    state.engine_picker_open = *open;
+                    cx.notify();
+                });
+            })
     }
 
-    pub(super) fn engine_options(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let border = cx.theme().border;
-        let mut models = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .px_5()
-            .py_2()
-            .border_b_1()
-            .border_color(border);
-        for (i, &engine) in Engine::ALL.iter().enumerate() {
-            let button = Button::new(("engine", i))
-                .label(engine.label())
-                .disabled(self.busy)
-                .on_click(
-                    cx.listener(move |state, _, window, cx| state.set_engine(engine, window, cx)),
-                );
-            models = models.child(if self.engine == engine {
-                button.primary()
-            } else {
-                button.outline()
-            });
-        }
-        models.child(
-            Button::new("manage-engines")
-                .ghost()
-                .icon(IconName::Settings)
-                .label(self.tr("Quản lý bộ máy", "Manage engines"))
-                .on_click(cx.listener(|state, _, _, cx| {
-                    state.engine_picker_open = false;
-                    state.audition.stop();
-                    state.page = Page::Setup;
-                    cx.notify();
-                })),
-        )
+    pub(super) fn appearance_control(
+        &self,
+        id: &'static str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let choices = [
+            (
+                Appearance::System,
+                IconName::Monitor,
+                self.tr("Hệ thống", "System"),
+            ),
+            (Appearance::Light, IconName::Sun, self.tr("Sáng", "Light")),
+            (Appearance::Dark, IconName::Moon, self.tr("Tối", "Dark")),
+        ];
+        let selected = self.appearance;
+        let &(_, icon, label) = choices
+            .iter()
+            .find(|(mode, _, _)| *mode == selected)
+            .unwrap();
+        let studio = cx.entity().downgrade();
+        Button::new(id)
+            .outline()
+            .icon(icon)
+            .label(label)
+            .dropdown_caret(true)
+            .accessibility_label(format!("{}: {label}", self.tr("Giao diện", "Appearance")))
+            .dropdown_menu(move |mut menu, _, _| {
+                for (mode, icon, label) in choices {
+                    let studio = studio.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .icon(icon)
+                            .checked(mode == selected)
+                            .on_click(move |_, window, cx| {
+                                let _ = studio.update(cx, |state, cx| {
+                                    state.appearance = mode;
+                                    appearance::apply(mode, window, cx);
+                                    state.save_preferences();
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    pub(super) fn interface_language_control(
+        &self,
+        id: &'static str,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let selected = self.english;
+        let label = if selected {
+            "English"
+        } else {
+            "Tiếng Việt"
+        };
+        let button_label = if compact {
+            if selected { "EN" } else { "VI" }
+        } else {
+            label
+        };
+        let anchor = if compact {
+            Anchor::TopRight
+        } else {
+            Anchor::TopLeft
+        };
+        let studio = cx.entity().downgrade();
+        Button::new(id)
+            .outline()
+            .label(button_label)
+            .dropdown_caret(true)
+            .accessibility_label(format!(
+                "{}: {label}",
+                self.tr("Ngôn ngữ giao diện", "Interface language")
+            ))
+            .dropdown_menu_with_anchor(anchor, move |mut menu, _, _| {
+                for (english, label) in [(false, "Tiếng Việt"), (true, "English")] {
+                    let studio = studio.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(english == selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = studio.update(cx, |state, cx| {
+                                    state.english = english;
+                                    state.save_preferences();
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
     }
 
     pub(super) fn generate_button(&self, cx: &mut Context<Self>) -> Button {
@@ -352,6 +459,11 @@ impl Studio {
                 .child(self.tr("NGÔN NGỮ VĂN BẢN", "TEXT LANGUAGE")),
         );
         if count > 1 {
+            let studio = cx.entity().downgrade();
+            let open_state = studio.clone();
+            let engine = self.engine;
+            let selected = self.language;
+            let english = self.english;
             language_control = language_control.child(
                 Button::new("toggle-language-picker")
                     .w_full()
@@ -359,52 +471,52 @@ impl Studio {
                     .label(name)
                     .dropdown_caret(true)
                     .aria_expanded(self.language_picker_open)
+                    .accessibility_label(format!(
+                        "{}: {name}",
+                        self.tr("Ngôn ngữ văn bản", "Text language")
+                    ))
                     .disabled(self.busy)
-                    .on_click(cx.listener(|state, _, _, cx| {
-                        state.language_picker_open = !state.language_picker_open;
-                        cx.notify();
-                    })),
+                    .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.max_h(px(224.)).scrollable(true);
+                        for language in engine.languages() {
+                            let code = language.code;
+                            let studio = studio.clone();
+                            let label = voice_catalog::language_label(engine, code, english)
+                                .unwrap_or(language.label);
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(code == selected)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = studio.update(cx, |state, cx| {
+                                            if state.busy || state.engine != engine {
+                                                return;
+                                            }
+                                            if state.language != code {
+                                                state.audition.stop();
+                                            }
+                                            state.language = code;
+                                            state.voice = voice_catalog::voice_for_language(
+                                                engine,
+                                                state.voice,
+                                                code,
+                                            );
+                                            state.save_preferences();
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+                    .on_open_change(move |open, _, cx| {
+                        let _ = open_state.update(cx, |state, cx| {
+                            state.language_picker_open = *open;
+                            cx.notify();
+                        });
+                    }),
             );
         } else {
             language_control = language_control.child(div().text_sm().child(name));
-        }
-        if count > 1 && self.language_picker_open {
-            let mut options = v_flex()
-                .id("language-options")
-                .max_h(px(164.))
-                .overflow_y_scroll()
-                .gap_1()
-                .p_1()
-                .border_1()
-                .rounded_md()
-                .border_color(border);
-            for language in self.engine.languages() {
-                let code = language.code;
-                let label = voice_catalog::language_label(self.engine, code, self.english)
-                    .unwrap_or(language.label);
-                options = options.child(
-                    Button::new(SharedString::from(format!("lang-{code}")))
-                        .ghost()
-                        .w_full()
-                        .selected(self.language == code)
-                        .label(label)
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if s.busy {
-                                return;
-                            }
-                            if s.language != code {
-                                s.audition.stop();
-                            }
-                            s.language = code;
-                            s.voice = voice_catalog::voice_for_language(s.engine, s.voice, code);
-                            s.language_picker_open = false;
-                            s.save_preferences();
-                            cx.notify();
-                        })),
-                );
-            }
-            language_control = language_control.child(options);
         }
         let query = self.voice_query.read(cx).value();
         let matching = voice_catalog::visible(
