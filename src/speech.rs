@@ -1,9 +1,14 @@
 use std::{
+    fs::{self, File},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
+use reqwest::{blocking::Client, redirect};
+use sha2::{Digest, Sha256};
 
 use crate::subtitles::{Cue, MAX_CUES, MAX_MS};
 
@@ -52,6 +57,107 @@ impl Progress {
 
 pub fn model_path(root: &Path) -> PathBuf {
     root.join("Models").join("whisper").join(MODEL_FILE)
+}
+
+fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(30 * 60))
+        .redirect(redirect::Policy::custom(|attempt| {
+            // Hugging Face answers with a signed CDN redirect on the hf.co family.
+            let url = attempt.url();
+            let host = url.host_str().unwrap_or_default();
+            let allowed =
+                host == "huggingface.co" || host == "hf.co" || host.ends_with(".hf.co");
+            if attempt.previous().len() >= 5
+                || url.scheme() != "https"
+                || url.port().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || !allowed
+            {
+                attempt.error("Rejected model download redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()?)
+}
+
+fn model_ready(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() == MODEL_BYTES)
+}
+
+fn stream_model(
+    mut input: impl Read,
+    mut file: impl Write,
+    bytes: u64,
+    sha256: &str,
+    progress: &Progress,
+) -> Result<()> {
+    let mut digest = Sha256::new();
+    let mut total = 0_u64;
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        progress.check()?;
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        ensure!(total <= bytes, "The speech model exceeded its advertised size.");
+        digest.update(&buffer[..count]);
+        file.write_all(&buffer[..count])?;
+        progress.received.store(total, Ordering::Relaxed);
+    }
+    ensure!(total == bytes, "The speech model was shorter than advertised.");
+    ensure!(
+        format!("{:x}", digest.finalize()).eq_ignore_ascii_case(sha256),
+        "Speech model checksum mismatch."
+    );
+    Ok(())
+}
+
+pub fn ensure_model(root: &Path, progress: &Progress) -> Result<PathBuf> {
+    let path = model_path(root);
+    if model_ready(&path) {
+        return Ok(path);
+    }
+    let dir = path.parent().context("Invalid speech model destination")?;
+    fs::create_dir_all(dir)?;
+    let part = dir.join(format!("{MODEL_FILE}.part"));
+    let download = (|| -> Result<()> {
+        progress.phase.store(CONTACTING, Ordering::Relaxed);
+        let response = client()?
+            .get(MODEL_URL)
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .context("Download the speech model")?;
+        if let Some(length) = response.content_length() {
+            ensure!(
+                length == MODEL_BYTES,
+                "Incorrect Content-Length for speech model."
+            );
+        }
+        progress.total.store(MODEL_BYTES, Ordering::Relaxed);
+        progress.phase.store(TRANSFERRING, Ordering::Relaxed);
+        stream_model(
+            response,
+            File::create(&part)?,
+            MODEL_BYTES,
+            MODEL_SHA256,
+            progress,
+        )
+    })();
+    if let Err(error) = download {
+        let _ = fs::remove_file(&part);
+        return Err(error);
+    }
+    progress.phase.store(EXTRACTING, Ordering::Relaxed);
+    fs::rename(&part, &path).context("Promote the verified speech model")?;
+    Ok(path)
 }
 
 /// Whisper reports timestamps in centiseconds; merge adjacent cues when the
@@ -184,5 +290,43 @@ mod tests {
         assert!(cues[0].text.starts_with("t1 "));
         assert!(cues.last().unwrap().text.ends_with("t601"));
         assert!(cues.windows(2).all(|pair| pair[0].end_ms <= pair[1].end_ms));
+    }
+
+    #[test]
+    fn stream_model_accepts_only_exact_length_and_checksum() {
+        let bytes = b"verified";
+        let sha = format!("{:x}", Sha256::digest(bytes));
+        assert!(stream_model(&bytes[..], Vec::new(), 8, &sha, &Progress::default()).is_ok());
+        assert!(stream_model(&b"too long!"[..], Vec::new(), 8, &sha, &Progress::default()).is_err());
+        assert!(stream_model(&b"short"[..], Vec::new(), 8, &sha, &Progress::default()).is_err());
+        assert!(stream_model(&b"modified"[..], Vec::new(), 8, &sha, &Progress::default()).is_err());
+    }
+
+    #[test]
+    fn stream_model_stops_on_cancel() {
+        use std::sync::atomic::Ordering;
+        let progress = Progress::default();
+        progress.cancelled.store(true, Ordering::Relaxed);
+        assert!(
+            stream_model(
+                &b"verified"[..],
+                Vec::new(),
+                8,
+                &"00".repeat(32),
+                &progress
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn model_ready_requires_the_pinned_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.bin");
+        std::fs::write(&path, b"short").unwrap();
+        assert!(!model_ready(&path));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MODEL_BYTES).unwrap();
+        assert!(model_ready(&path));
     }
 }
