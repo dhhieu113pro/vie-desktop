@@ -13,6 +13,8 @@ pub struct Profile {
     pub address: String,
     pub model: String,
     pub requires_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protected_key: Option<String>,
     #[serde(skip)]
     pub session_key: String,
 }
@@ -45,6 +47,7 @@ impl Profile {
                 .to_owned(),
             model: model.trim().to_owned(),
             requires_key: !key.trim().is_empty(),
+            protected_key: None,
             session_key: key.trim().to_owned(),
         })
     }
@@ -61,7 +64,22 @@ pub struct Profiles {
 impl Profiles {
     pub fn read(root: &Path) -> Result<Self> {
         match File::open(root.join("ai-providers.json")) {
-            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Ok(file) => {
+                let profiles: Self = serde_json::from_reader(file)?;
+                #[cfg(windows)]
+                let profiles = {
+                    let mut profiles = profiles;
+                    for item in &mut profiles.items {
+                        if let Some(saved) = &item.protected_key {
+                            item.requires_key = true;
+                            item.session_key =
+                                credentials::restore(saved, &item.address).unwrap_or_default();
+                        }
+                    }
+                    profiles
+                };
+                Ok(profiles)
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
@@ -69,7 +87,20 @@ impl Profiles {
 
     pub fn save(&self, root: &Path) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut file, self)?;
+        #[cfg(windows)]
+        let stored = {
+            let mut stored = self.clone();
+            for item in &mut stored.items {
+                if !item.session_key.is_empty() {
+                    item.protected_key = Some(credentials::protect(&item.session_key, &item.address)
+                        .context("Windows could not encrypt the API key. Provider settings were not saved.")?);
+                }
+            }
+            stored
+        };
+        #[cfg(not(windows))]
+        let stored = self;
+        serde_json::to_writer(&mut file, &stored)?;
         file.persist(root.join("ai-providers.json"))?;
         Ok(())
     }
@@ -114,13 +145,116 @@ impl Profiles {
             .context("Choose an AI provider first.")?;
         ensure!(
             !current.requires_key || !current.session_key.is_empty(),
-            "Enter the selected provider's API key for this session."
+            "Enter the selected provider's API key in Manage AI providers."
         );
         Ok(Route {
             profiles: self.items.clone(),
             selection: Selection::Direct(index),
         })
     }
+}
+
+#[cfg(windows)]
+mod credentials {
+    use anyhow::{Result, ensure};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+    };
+
+    pub fn protect(key: &str, address: &str) -> Result<String> {
+        Ok(STANDARD.encode(transform(key.as_bytes(), address, true)?))
+    }
+
+    pub fn restore(saved: &str, address: &str) -> Result<String> {
+        Ok(String::from_utf8(transform(
+            &STANDARD.decode(saved)?,
+            address,
+            false,
+        )?)?)
+    }
+
+    fn transform(bytes: &[u8], address: &str, encrypt: bool) -> Result<Vec<u8>> {
+        fn blob(value: &[u8]) -> Result<CRYPT_INTEGER_BLOB> {
+            Ok(CRYPT_INTEGER_BLOB {
+                cbData: value.len().try_into()?,
+                pbData: value.as_ptr().cast_mut(),
+            })
+        }
+        ensure!(!bytes.is_empty(), "Empty credential");
+        let input = blob(bytes)?;
+        // Bind the key to its endpoint so editing the JSON cannot redirect credentials.
+        let context = format!("Vie Voices provider v1/{address}");
+        let entropy = blob(context.as_bytes())?;
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: DPAPI reads the live input buffers synchronously. Its successful
+        // output belongs to LocalFree. Use current-user scope and never open prompts.
+        unsafe {
+            let ok = if encrypt {
+                CryptProtectData(
+                    &input,
+                    null(),
+                    &entropy,
+                    null(),
+                    null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            } else {
+                CryptUnprotectData(
+                    &input,
+                    null_mut(),
+                    &entropy,
+                    null(),
+                    null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            ensure!(!output.pbData.is_null(), "Missing DPAPI output");
+            let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            LocalFree(output.pbData.cast());
+            Ok(data)
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_provider_keys_survive_restart_and_reject_redirects() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("ai-providers.json");
+    let mut profiles = Profiles::default();
+    profiles
+        .items
+        .push(Profile::new("A", "https://a.test", "model", "dummy-key")?);
+    profiles
+        .items
+        .push(Profile::new("B", "https://b.test", "model", "another-key")?);
+    profiles.save(root.path())?;
+    let saved = std::fs::read_to_string(&file)?;
+    assert!(!saved.contains("dummy-key") && !saved.contains("another-key"));
+    std::fs::write(
+        &file,
+        saved.replace("https://a.test", "https://redirect.test"),
+    )?;
+    let loaded = Profiles::read(root.path())?;
+    assert!(loaded.direct_route(0).is_err());
+    assert!(loaded.items[1].session_key == "another-key");
+    loaded.save(root.path())?;
+    std::fs::write(
+        &file,
+        std::fs::read_to_string(&file)?.replace("https://redirect.test", "https://a.test"),
+    )?;
+    assert!(Profiles::read(root.path())?.items[0].session_key == "dummy-key");
+    Ok(())
 }
 
 enum Selection {
@@ -289,7 +423,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     #[test]
-    fn routes_dubbing_translation_and_review_and_keeps_keys_in_memory() -> Result<()> {
+    fn routes_dubbing_translation_and_review_and_protects_keys() -> Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -385,7 +519,14 @@ mod tests {
         let restored = Profiles::read(root.path())?;
         assert_eq!(restored.items.len(), 2);
         assert_eq!(restored.selected, Some(1));
-        assert!(restored.selected().unwrap().session_key.is_empty());
+        let saved = std::fs::read_to_string(root.path().join("ai-providers.json"))?;
+        assert!(!saved.contains("test-secret") && !saved.contains("primary-secret"));
+        #[cfg(windows)]
+        {
+            assert!(restored.selected().unwrap().session_key == "test-secret");
+            restored.route()?;
+        }
+        #[cfg(not(windows))]
         assert!(restored.route().is_err());
         use crate::{
             dialogue::Progress,

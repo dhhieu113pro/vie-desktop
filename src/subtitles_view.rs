@@ -1234,8 +1234,8 @@ impl Studio {
                 self.ai_profiles.has_selection() && self.ai_profiles.route().is_err(),
                 |panel| {
                     panel.child(div().text_sm().child(self.tr(
-                        "Nhập lại khóa API trong phần quản lý nhà cung cấp cho phiên này.",
-                        "Re-enter the API key in Manage AI providers for this session.",
+                        "Nhập lại khóa API trong phần quản lý nhà cung cấp.",
+                        "Re-enter the API key in Manage AI providers.",
                     )))
                 },
             )

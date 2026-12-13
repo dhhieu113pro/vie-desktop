@@ -27,7 +27,7 @@ Choose **Translate → AI provider (ezRouter)** to use OCR evidence, or run **Re
 
 ## Fitting dialogue to video
 
-Choose **AI review & dub** to review the draft with the selected ezRouter route and synthesize the corrected script after review succeeds. For OpenRouter, enter the key under **AI Providers** each session. When captions drift, Vie compares nearby OCR wording with the source transcript. The AI also receives each cue’s time budget and, when the selected take matches the draft, measured speech durations. This lets it shorten crowded lines before synthesis. Check the result for omitted details.
+Choose **AI review & dub** to review the draft with the selected ezRouter route and synthesize the corrected script after review succeeds. For OpenRouter, enter the key under **AI Providers**. Windows encrypts saved keys for the current user and provider URL. On older builds, keys existed only in memory, so enter the key once after upgrading. Leave the field blank when editing to keep the key for the same URL. Other platforms still use session keys. When captions drift, Vie compares nearby OCR wording with the source transcript. The AI also receives each cue’s time budget and, when the selected take matches the draft, measured speech durations. This lets it shorten crowded lines before synthesis. Check the result for omitted details.
 
 In **Dub**, automatic fitting speeds up long lines with FFmpeg while preserving pitch. Shorter lines keep their natural pace. **Fit take to timeline** creates a separate take from an existing recording without another model call. If a line sounds rushed, shorten its text or adjust its timing and dub again.
 

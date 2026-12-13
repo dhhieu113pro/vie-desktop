@@ -356,7 +356,18 @@ impl Studio {
             (self.tr("URL cơ sở", "Base URL"), &editor.address),
             (self.tr("ID mô hình", "Model ID"), &editor.model),
             (
-                self.tr("Khóa API (tùy chọn)", "API key (optional)"),
+                if editor
+                    .editing
+                    .and_then(|i| self.ai_profiles.items.get(i))
+                    .is_some_and(|p| !p.session_key.is_empty())
+                {
+                    self.tr(
+                        "Đã có khóa API · Để trống để giữ nếu URL không đổi",
+                        "API key set · Leave blank to keep for the same URL",
+                    )
+                } else {
+                    self.tr("Khóa API (tùy chọn)", "API key (optional)")
+                },
                 &editor.key,
             ),
         ];
@@ -364,10 +375,12 @@ impl Studio {
         v_flex().gap_3()
             .children(fields.map(|(label, input)| v_flex().gap_1()
                 .child(div().text_sm().child(label)).child(Input::new(input).disabled(disabled))))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(self.tr(
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(if cfg!(windows) {
+                self.tr("Windows mã hóa khóa API theo tài khoản của bạn. Thử kết nối sẽ gửi một tin nhắn ngắn đến mô hình.", "Windows encrypts saved keys for your account. Testing sends a short message to the model.")
+            } else { self.tr(
                 "Khóa API chỉ dùng trong phiên này. Thử kết nối sẽ gửi một tin nhắn ngắn đến mô hình.",
                 "API keys stay in this session. Testing sends a short message to the model.",
-            )))
+            ) }))
             .when(editor.checking, |form| form.child(div().text_sm()
                 .child(self.tr("Đang kiểm tra kết nối…", "Testing connection…"))))
             .when(editor.tested, |form| form.child(div().text_sm()
