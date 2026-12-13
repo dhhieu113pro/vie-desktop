@@ -311,7 +311,7 @@ mod tests {
                         }
                         let body=&payload["messages"][1]["content"];
                         let content = body.as_str().or_else(||body[0]["text"].as_str()).unwrap();
-                        let answer = if content.contains("available_ms") {
+                        let answer = if content.contains(r#""draft""#) {
                             "Xin chào!"
                         } else if content == "Connection test from Vie Voices." {
                             "OK"
@@ -444,6 +444,7 @@ mod tests {
                 confidence: 99,
             }],
             speakers: vec![Some(2)],
+            spoken_ms: vec![Some(3150)],
             vision: None,
         };
         let output = process(
@@ -507,6 +508,8 @@ mod tests {
                 serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap())?;
             let entry = &body["cues"][0];
             assert_eq!(entry["speaker"], 2);
+            assert_eq!(entry["spoken_ms"], 3150);
+            assert_eq!(entry["target_words"], 1);
             assert_eq!(entry["ocr"][0]["text"], "沈念");
             assert_eq!(entry["ocr"][0]["subtitle"], false);
             if review {

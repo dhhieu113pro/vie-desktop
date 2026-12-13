@@ -78,28 +78,31 @@ impl Player {
     }
 }
 
+fn decoder_at(
+    path: Option<PathBuf>,
+    position: Duration,
+) -> Result<Option<Decoder<std::io::BufReader<File>>>> {
+    use rodio::Source as _;
+    let Some(path) = path else { return Ok(None) };
+    let mut audio = Decoder::try_from(File::open(path)?)?;
+    if audio
+        .total_duration()
+        .is_some_and(|duration| position >= duration)
+    {
+        return Ok(None);
+    }
+    if !position.is_zero() {
+        audio
+            .try_seek(position)
+            .map_err(|e| anyhow!("Could not seek audio: {e}"))?;
+    }
+    Ok(Some(audio))
+}
+
 impl SourceAudio {
     fn load(video: &Path, cancel: &AtomicBool) -> Result<Self> {
         let directory = tempfile::tempdir()?;
-        let probe = crate::media::ffprobe(
-            directory.path(),
-            crate::media::LOCAL
-                .iter()
-                .chain(dubbing::VIDEO)
-                .chain(&[
-                    "-select_streams",
-                    "a:0",
-                    "-show_entries",
-                    "stream=index",
-                    "-of",
-                    "csv=p=0",
-                    "-i",
-                ])
-                .map(std::ffi::OsStr::new)
-                .chain([video.as_os_str()]),
-            cancel,
-        )?;
-        let has_audio = !probe.is_empty();
+        let has_audio = dubbing::has_audio(video, directory.path(), cancel)?;
         let audio = Self {
             directory,
             has_audio,
@@ -401,6 +404,7 @@ impl Studio {
         if dubbed && take_audio.is_none() {
             return;
         }
+        let original = self.library.mix.original;
         let cached = self.dub_player.source_audio.clone();
 
         if let Some(cancel) = self.dub_preview_cancel.take() {
@@ -415,7 +419,7 @@ impl Studio {
             let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    let source_audio = if !dubbed && cached.is_none() {
+                    let source_audio = if (!dubbed || original > 0) && cached.is_none() {
                         source
                             .as_ref()
                             .map(|video| SourceAudio::load(video, &task_cancel))
@@ -431,15 +435,24 @@ impl Studio {
                         .as_ref()
                         .map(|path| FrameStream::open(path, frame_start))
                         .transpose()?;
-                    let wav = if dubbed {
-                        take_audio
+                    let position = Duration::from_millis(start_ms);
+                    let voice = if dubbed {
+                        decoder_at(take_audio, position)?
                     } else {
-                        source_audio
-                            .as_ref()
-                            .filter(|audio| audio.has_audio)
-                            .map(|audio| audio.path())
+                        None
                     };
-                    Ok::<_, anyhow::Error>((frames, wav, source_audio))
+                    let original_audio = if !dubbed || original > 0 {
+                        decoder_at(
+                            source_audio
+                                .as_ref()
+                                .filter(|a| a.has_audio)
+                                .map(|a| a.path()),
+                            position,
+                        )?
+                    } else {
+                        None
+                    };
+                    Ok::<_, anyhow::Error>((frames, voice, original_audio, source_audio))
                 })
                 .await;
             let started = this
@@ -453,32 +466,25 @@ impl Studio {
                         return false;
                     }
                     state.dub_player.pending = None;
-                    match prepared.and_then(|(frames, wav, source_audio)| {
+                    match prepared.and_then(|(frames, voice, original_audio, source_audio)| {
+                        use rodio::Source as _;
                         state.dub_player.source_audio = source_audio;
-                        let audio = wav
-                            .map(|wav| -> Result<_> {
-                                let file = File::open(wav)?;
-                                let mut decoder = Decoder::try_from(file)?;
-                                let audio_duration = rodio::Source::total_duration(&decoder);
-                                let position = Duration::from_millis(start_ms);
-                                if audio_duration.is_some_and(|duration| position >= duration) {
-                                    return Ok(None);
-                                }
-                                if start_ms > 0 {
-                                    rodio::Source::try_seek(&mut decoder, position).map_err(
-                                        |error| anyhow!("Could not seek audio: {error}"),
-                                    )?;
-                                }
-                                let playback = Playback::with_source(decoder, true)?;
-                                playback.sink.set_volume(if state.dub_player.muted {
-                                    0.
-                                } else {
-                                    1.
-                                });
-                                Ok(Some(playback))
-                            })
-                            .transpose()?
-                            .flatten();
+                        let gain = if dubbed { original as f32 / 100. } else { 1. };
+                        let audio = match (voice, original_audio) {
+                            (Some(v), Some(bg)) => {
+                                Some(Playback::with_source(v.mix(bg.amplify(gain)), true)?)
+                            }
+                            (Some(v), None) => Some(Playback::with_source(v, true)?),
+                            (None, Some(bg)) => {
+                                Some(Playback::with_source(bg.amplify(gain), true)?)
+                            }
+                            _ => None,
+                        };
+                        if let Some(audio) = &audio {
+                            audio
+                                .sink
+                                .set_volume(if state.dub_player.muted { 0. } else { 1. });
+                        }
                         Ok(Running {
                             token: cancel.clone(),
                             created: Instant::now(),

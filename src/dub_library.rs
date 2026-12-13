@@ -19,6 +19,8 @@ struct Project {
     #[serde(default)]
     extraction: ocr::Mode,
     #[serde(default)]
+    mix: Mix,
+    #[serde(default)]
     ocr_cache: Option<String>,
 }
 
@@ -169,7 +171,21 @@ fn cards(root: &Path, takes: &[Take]) -> Vec<Card> {
         })
         .collect()
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Mix {
+    pub original: u8,
+    pub fit: bool,
+}
+impl Default for Mix {
+    fn default() -> Self {
+        Self {
+            original: 75,
+            fit: true,
+        }
+    }
+}
 pub(super) struct Library {
+    pub mix: Mix,
     pub visible: bool,
     pub query: Entity<InputState>,
     pub takes: Vec<String>,
@@ -184,6 +200,7 @@ impl Library {
     pub fn new(window: &mut Window, cx: &mut Context<Studio>) -> Self {
         Self {
             visible: false,
+            mix: Default::default(),
             query: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Tìm theo tên / Search by title…")
             }),
@@ -196,6 +213,7 @@ impl Library {
         }
     }
     pub fn detach(&mut self) {
+        self.mix = Default::default();
         self.title = None;
         self.takes.clear();
         self.rendered_text = None;
@@ -240,6 +258,7 @@ impl Studio {
             takes: self.library.takes.clone(),
             rendered: self.has_video_take(cx),
             cast: (&self.speakers).into(),
+            mix: self.library.mix,
             extraction: if self.library.mode == ocr::Mode::Vision {
                 ocr::Mode::Combined
             } else {
@@ -337,6 +356,8 @@ impl Studio {
                 _ => DubInspector::Video,
             };
             self.library.title = Some(p.title);
+            self.library.mix = p.mix;
+            self.library.mix.original = self.library.mix.original.min(100);
             self.library.mode = match p.extraction {
                 ocr::Mode::Vision => ocr::Mode::Combined,
                 m => m,

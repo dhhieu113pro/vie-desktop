@@ -840,8 +840,8 @@ impl Studio {
         };
         v_flex().gap_2()
             .child(div().text_sm().text_color(muted).child(self.tr(
-                "Chọn MP4/MOV để thay âm gốc bằng bản đang chọn và thêm phụ đề có thể bật/tắt. Giữ khung hình cuối nếu lời thoại dài hơn. Cần FFmpeg và ffprobe.",
-                "Choose an MP4/MOV to replace its audio with the selected take and add selectable captions. If speech runs longer, the last frame holds. Requires FFmpeg and ffprobe.",
+                "MP4 dùng âm lượng gốc đã chọn và phụ đề có thể bật/tắt. WAV và MP3 chỉ chứa lời lồng tiếng.",
+                "MP4 uses the preview mix and selectable captions. WAV and MP3 contain only the dub.",
             )))
             .child(div().text_sm().text_color(muted).child(hint))
             .when(current.is_some(), |panel| panel.child(h_flex().gap_2().flex_wrap()
@@ -883,6 +883,7 @@ impl Studio {
         };
         let wav = store.wav(take);
         let captions = store.subtitle_file(take);
+        let original = self.library.mix.original;
         let selected_video = self.dub_source.clone();
         let picker = selected_video.is_none().then(|| {
             cx.prompt_for_paths(PathPromptOptions {
@@ -939,7 +940,9 @@ impl Studio {
                 };
                 let path = destination.clone();
                 cx.background_executor()
-                    .spawn(async move { dubbing::export(&video, &wav, &captions, &path, &cancel) })
+                    .spawn(async move {
+                        dubbing::export(&video, &wav, &captions, &path, original, &cancel)
+                    })
                     .await?;
                 Ok(Some(destination))
             }

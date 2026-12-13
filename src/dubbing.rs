@@ -521,11 +521,34 @@ pub(crate) fn validate_speech_source(
     video_duration(video, scratch, cancel)
 }
 
+pub(crate) fn has_audio(video: &Path, scratch: &Path, cancel: &AtomicBool) -> Result<bool> {
+    let probe = crate::media::ffprobe(
+        scratch,
+        crate::media::LOCAL
+            .iter()
+            .chain(VIDEO)
+            .chain(&[
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+                "-i",
+            ])
+            .map(std::ffi::OsStr::new)
+            .chain([video.as_os_str()]),
+        cancel,
+    )?;
+    Ok(!probe.is_empty())
+}
+
 pub fn export(
     video: &Path,
     narration: &Path,
     captions: &Path,
     destination: &Path,
+    original: u8,
     cancel: &AtomicBool,
 ) -> Result<()> {
     media::check(cancel)?;
@@ -556,6 +579,7 @@ pub fn export(
     let duration = video_duration(video, dir.path(), cancel)?
         .max(audio_duration)
         .max(cues.iter().map(|cue| cue.end_ms).max().unwrap_or_default() as f64 / 1_000.);
+    let mix = original > 0 && has_audio(video, dir.path(), cancel)?;
     // Round up to the next video frame so rounding cannot remove the speech tail.
     let duration = format!("{:.6}", (checked_duration(duration)? * 30.).ceil() / 30.);
     let mut args = Vec::new();
@@ -571,17 +595,25 @@ pub fn export(
     add(&mut args, &["-f", "wav", "-i"]);
     args.push(narration.as_os_str().into());
     add(&mut args, LOCAL);
+    add(&mut args, &["-f", "srt", "-i", "captions.srt"]);
+    if mix {
+        // Keep the dub at unity gain. Compensate limiter latency and pad the
+        // longer track to the video duration, including gaps after narration.
+        let graph = format!(
+            "[0:a:0]aresample=48000:async=1:first_pts=0,volume={:.2}[bg];[1:a:0]asetpts=PTS-STARTPTS,aresample=48000,pan=stereo|c0=c0|c1=c0[voice];[voice][bg]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.98:level=false:latency=true,apad[mix]",
+            original.min(100) as f32 / 100.
+        );
+        add(&mut args, &["-filter_complex", &graph]);
+    } else {
+        add(&mut args, &["-af", "asetpts=PTS-STARTPTS,apad"]);
+    }
     add(
         &mut args,
         &[
-            "-f",
-            "srt",
-            "-i",
-            "captions.srt",
             "-map",
             "0:V:0",
             "-map",
-            "1:a:0",
+            if mix { "[mix]" } else { "1:a:0" },
             "-map",
             "2:s:0",
             "-map_metadata",
@@ -590,8 +622,6 @@ pub fn export(
             "-1",
             "-vf",
             "setpts=PTS-STARTPTS,fps=30,scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,tpad=stop_mode=clone:stop=-1",
-            "-af",
-            "asetpts=PTS-STARTPTS,apad",
             "-t",
         ],
     );
@@ -654,13 +684,13 @@ mod tests {
         assert!(checked_duration(1800.0).is_ok());
         assert!(checked_duration(1800.5).is_err());
         assert!(
-            export(&input, &input, &input, &input, &AtomicBool::default())
+            export(&input, &input, &input, &input, 0, &AtomicBool::default())
                 .unwrap_err()
                 .to_string()
                 .contains("existing files")
         );
         let output = dir.path().join("dubbed.mp4");
-        assert!(export(&input, &input, &input, &output, &AtomicBool::new(true)).is_err());
+        assert!(export(&input, &input, &input, &output, 0, &AtomicBool::new(true)).is_err());
         assert!(!output.exists());
         assert_eq!(fs::read(&input).unwrap(), b"original");
     }
@@ -745,7 +775,7 @@ mod tests {
         .unwrap();
         fs::write(&wav, &audio.wav).unwrap();
         fs::write(&srt, captions).unwrap();
-        export(&video, &wav, &srt, &output, &cancel).unwrap();
+        export(&video, &wav, &srt, &output, 0, &cancel).unwrap();
         assert_eq!(fs::read(&video).unwrap(), source);
         let info: serde_json::Value = serde_json::from_slice(
             &media::ffprobe(
@@ -839,6 +869,50 @@ mod tests {
             "Original source audio was not fully replaced"
         );
         assert!(samples[29_500..].iter().any(|&s| s > 500));
+        let mixed = dir.path().join("mixed.mp4");
+        export(&video, &wav, &srt, &mixed, 75, &cancel).unwrap();
+        let rms = |path: &Path, at: &str| {
+            let pcm = media::command("ffmpeg")
+                .args(["-v", "error", "-ss", at, "-i"])
+                .arg(path)
+                .args(["-t", "0.45", "-ac", "2", "-ar", "48000", "-f", "s16le", "-"])
+                .output()
+                .unwrap();
+            assert!(pcm.status.success() && !pcm.stdout.is_empty());
+            (pcm.stdout
+                .chunks_exact(2)
+                .map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])).powi(2))
+                .sum::<f64>()
+                / (pcm.stdout.len() / 2) as f64)
+                .sqrt()
+        };
+        let ratio = rms(&mixed, "0.2") / rms(&video, "0.2");
+        println!("Original RMS ratio {ratio}");
+        assert!((ratio - 0.75).abs() < 0.04, "Mix gain {ratio}");
+        assert!(rms(&mixed, "1.4") > 500.);
+        let silent = dir.path().join("silent.mp4");
+        media::ffmpeg(
+            dir.path(),
+            [
+                "-i",
+                video.to_str().unwrap(),
+                "-an",
+                "-c:v",
+                "copy",
+                "silent.mp4",
+            ],
+            &cancel,
+        )
+        .unwrap();
+        export(
+            &silent,
+            &wav,
+            &srt,
+            &dir.path().join("dub-only.mp4"),
+            75,
+            &cancel,
+        )
+        .unwrap();
         cancel.store(true, Ordering::Relaxed);
         assert!(
             export(
@@ -846,6 +920,7 @@ mod tests {
                 &wav,
                 &srt,
                 &dir.path().join("cancelled.mp4"),
+                75,
                 &cancel
             )
             .is_err()

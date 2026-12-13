@@ -24,3 +24,11 @@ Frames are temporary. Recognized text is stored locally under `Dubbing/ocr` in t
 Choose **Translate → AI provider (ezRouter)** to use OCR evidence, or run **Review with AI** after a Google translation. Google receives only cue text. AI requests include overlapping screen text, recent notes, available speaker IDs, and short examples from previous batches. Run speaker detection first if you want speaker context. AI review compares the original with the translated draft. The model can make mistakes, especially when the transcript and screen disagree.
 
 **Vision AI** is optional. Selecting this mode enables sending up to two JPEG frames per batch of 12 cues to the selected AI route during translation or review. A fallback route may try more than one provider. Use a provider that accepts OpenAI-compatible image input. Choose **Whisper + OCR** to keep images local. Reopening a project resets Vision AI to Whisper + OCR.
+
+## Fitting dialogue to video
+
+Choose **AI review & dub** to review the draft with the selected ezRouter route and synthesize the corrected script after review succeeds. For OpenRouter, enter the key under **AI Providers** each session. When captions drift, Vie compares nearby OCR wording with the source transcript. The AI also receives each cue’s time budget and, when the selected take matches the draft, measured speech durations. This lets it shorten crowded lines before synthesis. Check the result for omitted details.
+
+In **Dub**, automatic fitting speeds up long lines with FFmpeg while preserving pitch. Shorter lines keep their natural pace. **Fit take to timeline** creates a separate take from an existing recording without another model call. If a line sounds rushed, shorten its text or adjust its timing and dub again.
+
+Original volume defaults to 75% of the source amplitude, a 25% reduction. This affects dubbed playback and MP4 export, including any original dialogue. Set it to 0% for the dub alone. Saved narration WAV files stay separate.

@@ -37,6 +37,8 @@ pub struct Take {
     pub duration: f64,
     #[serde(default)]
     pub has_subtitles: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<subtitles::Fit>,
     #[serde(default)]
     pub source: Option<SourceKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,7 +193,7 @@ impl TakeStore {
         original: &str,
         srt: Option<&str>,
     ) -> Result<Take> {
-        self.save_with_replay(request, artifact, source, original, srt, None)
+        self.save_with_replay(request, artifact, source, original, srt, None, None)
     }
 
     fn save_with_replay(
@@ -202,6 +204,7 @@ impl TakeStore {
         original: &str,
         srt: Option<&str>,
         replay_key: Option<String>,
+        fit: Option<subtitles::Fit>,
     ) -> Result<Take> {
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let take = Take {
@@ -220,12 +223,41 @@ impl TakeStore {
                 .flatten(),
             duration: artifact.duration_seconds,
             has_subtitles: srt.is_some(),
+            fit,
             source: Some(source),
             replay: replay_key.map(|key| ReplayEntry {
                 key,
                 wav_bytes: artifact.wav.len() as u64,
             }),
         };
+        self.persist_take(take, artifact, original, srt)
+    }
+
+    pub fn refit(
+        &self,
+        mut take: Take,
+        script: &str,
+        progress: &dialogue::Progress,
+    ) -> Result<Take> {
+        let rendered = subtitles::parse(&fs::read_to_string(self.subtitle_file(&take))?)?;
+        let target = subtitles::parse(script)?;
+        let (audio, srt, report) =
+            subtitles::refit(&self.wav(&take), &rendered, &target, progress)?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        take.id = format!("{stamp:020}-{}", std::process::id());
+        take.duration = audio.duration_seconds;
+        take.fit = Some(report);
+        take.replay = None;
+        self.persist_take(take, audio, script, Some(&srt))
+    }
+
+    fn persist_take(
+        &self,
+        take: Take,
+        artifact: Artifact,
+        original: &str,
+        srt: Option<&str>,
+    ) -> Result<Take> {
         let audio = self.wav(&take);
         let mut created = Vec::new();
         let save = (|| -> Result<()> {
@@ -273,7 +305,7 @@ enum Operation {
     Single,
     Captioned,
     Dialogue(dialogue::Job, SourceKind),
-    Subtitles(subtitles::Job, String),
+    Subtitles(subtitles::Job, String, bool),
 }
 
 struct Job {
@@ -409,6 +441,7 @@ fn read_section(
         &request.text,
         None,
         key.clone(),
+        None,
     )?;
     if let Some(key) = key {
         index
@@ -566,15 +599,21 @@ impl StudioWorker {
                                 let audio = dialogue::render(dialogue, &mut say)?;
                                 store.save(&job.request, audio, source, &job.request.text, None)
                             }
-                            Operation::Subtitles(subtitles, original) => {
-                                let (audio, srt) =
-                                    subtitles::render(subtitles, &job.request, &mut say)?;
-                                store.save(
+                            Operation::Subtitles(subtitles, original, fit) => {
+                                let (audio, srt, report) = subtitles::render_timed(
+                                    subtitles,
+                                    &job.request,
+                                    &mut say,
+                                    fit,
+                                )?;
+                                store.save_with_replay(
                                     &job.request,
                                     audio,
                                     SourceKind::Subtitles,
                                     &original,
                                     Some(&srt),
+                                    None,
+                                    fit.then_some(report),
                                 )
                             }
                         }
@@ -664,8 +703,9 @@ impl StudioWorker {
         request: Request,
         job: subtitles::Job,
         original: String,
+        fit: bool,
     ) -> Result<oneshot::Receiver<Result<Take>>> {
-        self.submit(request, Operation::Subtitles(job, original))
+        self.submit(request, Operation::Subtitles(job, original, fit))
     }
 
     pub fn slide_video(
