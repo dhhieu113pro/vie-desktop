@@ -1,119 +1,105 @@
 use super::*;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
+#[derive(Clone, Copy)]
+enum SpeechTask {
+    Synthesis,
+    Whisper,
+    Speakers,
+}
+
 impl Studio {
-    fn analysis_device(
-        &self,
-        whisper: bool,
-        available: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn device_picker(&self, task: SpeechTask, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (id, title, auto) = match task {
+            SpeechTask::Synthesis => (
+                "settings-compute-device",
+                self.tr("Tổng hợp giọng", "Synthesis"),
+                self.synthesis_auto,
+            ),
+            SpeechTask::Whisper => ("whisper-device", "Whisper", !self.whisper_cpu),
+            SpeechTask::Speakers => (
+                "speakers-device",
+                self.tr("Người nói", "Speakers"),
+                !self.speakers_cpu,
+            ),
+        };
+        let automatic = self.tr("GPU tự động", "Auto GPU");
+        let label = if auto { automatic } else { "CPU" };
         let studio = cx.entity().downgrade();
-        let cpu = if whisper {
-            self.whisper_cpu
-        } else {
-            self.speakers_cpu
+        let disabled = match task {
+            SpeechTask::Synthesis => self.busy || self.cuda_checking || self.worker.is_none(),
+            _ => self.dub_transcribe.is_some(),
         };
-        let title = if whisper {
-            "Whisper"
-        } else {
-            self.tr("Người nói", "Speakers")
-        };
-        let device = if !available {
-            self.tr("CPU (thiếu bộ CUDA)", "CPU (CUDA worker missing)")
-        } else if cpu {
-            "CPU"
-        } else {
-            "CUDA"
-        };
-        Button::new(if whisper {
-            "whisper-device"
-        } else {
-            "speakers-device"
-        })
-        .outline()
-        .dropdown_caret(true)
-        .label(format!("{title} · {device}"))
-        .disabled(!available || self.busy || self.cuda_checking || self.dub_transcribe.is_some())
-        .dropdown_menu(move |mut menu, _, _| {
-            for (use_cpu, name) in [(false, "CUDA"), (true, "CPU")] {
-                let owner = studio.clone();
-                menu = menu.item(PopupMenuItem::new(name).checked(use_cpu == cpu).on_click(
-                    move |_, _, cx| {
-                        let _ = owner.update(cx, |s, cx| {
-                            if whisper {
-                                s.whisper_cpu = use_cpu
-                            } else {
-                                s.speakers_cpu = use_cpu
-                            }
-                            s.save_preferences();
-                            cx.notify();
-                        });
-                    },
-                ));
-            }
-            menu
-        })
+        Button::new(id)
+            .outline()
+            .dropdown_caret(true)
+            .label(format!("{title} · {label}"))
+            .disabled(disabled)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (use_gpu, name) in [(true, automatic), (false, "CPU")] {
+                    let owner = studio.clone();
+                    menu = menu.item(PopupMenuItem::new(name).checked(use_gpu == auto).on_click(
+                        move |_, _, cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                match task {
+                                    SpeechTask::Synthesis => {
+                                        return s.select_compute_device(use_gpu, cx);
+                                    }
+                                    SpeechTask::Whisper => s.whisper_cpu = !use_gpu,
+                                    SpeechTask::Speakers => s.speakers_cpu = !use_gpu,
+                                }
+                                s.save_preferences();
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
     }
 
     fn compute_device_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let studio = cx.entity().downgrade();
-        let enabled = self.cuda_enabled;
+        let (whisper, speakers) = gpu_speech::installed();
+        let mut fallback = Vec::new();
+        if self.synthesis_auto && !self.cuda_checking && !backend::using_cuda() {
+            fallback.push(self.tr("Tổng hợp giọng", "Synthesis"));
+        }
+        if !self.whisper_cpu && !whisper {
+            fallback.push("Whisper");
+        }
+        if !self.speakers_cpu && !speakers {
+            fallback.push(self.tr("Người nói", "Speakers"));
+        }
         let muted = cx.theme().muted_foreground;
-        let label = self.tr("Thiết bị xử lý giọng nói", "Speech device");
-        let status = if self.cuda_checking {
-            self.tr("Đang kiểm tra thiết bị…", "Checking device…")
-        } else if enabled {
-            self.tr(
-                "Tổng hợp giọng dùng CUDA. Chọn thiết bị cho từng tác vụ bên dưới. Nếu CUDA lỗi, tác vụ sẽ thử lại bằng CPU.",
-                "Synthesis uses CUDA. Choose a device for each task below. If CUDA fails, that task retries on CPU.",
-            )
-        } else {
-            self.tr(
-                "Tổng hợp giọng, Whisper và phân tích người nói dùng CPU.",
-                "Synthesis, Whisper and speaker detection use the CPU.",
-            )
-        };
         v_flex()
             .gap_2()
             .pt_2()
-            .child(div().text_sm().font_semibold().child(label))
             .child(
-                Button::new("settings-compute-device")
-                    .outline()
-                    .label(if enabled { "CUDA (NVIDIA GPU)" } else { "CPU" })
-                    .accessibility_label(format!(
-                        "{label} · {}",
-                        if enabled { "CUDA" } else { "CPU" }
-                    ))
-                    .dropdown_caret(true)
-                    .disabled(
-                        self.busy
-                            || self.dub_transcribe.is_some()
-                            || self.cuda_checking
-                            || self.worker.is_none(),
-                    )
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (cuda, label) in [(false, "CPU"), (true, "CUDA (NVIDIA GPU)")] {
-                            let studio = studio.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(label).checked(cuda == enabled).on_click(
-                                    move |_, _, cx| {
-                                        let _ = studio.update(cx, |state, cx| {
-                                            state.select_compute_device(cuda, cx)
-                                        });
-                                    },
-                                ),
-                            );
-                        }
-                        menu
-                    }),
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(self.tr("Thiết bị xử lý giọng nói", "Speech device")),
             )
-            .child(div().text_sm().text_color(muted).child(status))
-            .when(enabled, |view| {
-                let (whisper, speakers) = gpu_speech::installed();
-                view.child(self.analysis_device(true, whisper, cx))
-                    .child(self.analysis_device(false, speakers, cx))
+            .child(self.device_picker(SpeechTask::Synthesis, cx))
+            .child(self.device_picker(SpeechTask::Whisper, cx))
+            .child(self.device_picker(SpeechTask::Speakers, cx))
+            .child(div().text_sm().text_color(muted).child(self.tr(
+                "GPU tự động ưu tiên CUDA. Nếu không dùng được, tác vụ đó sẽ dùng CPU.",
+                "Auto GPU tries CUDA first. If it fails, only that task switches to CPU.",
+            )))
+            .when(self.cuda_checking, |v| {
+                v.child(
+                    div()
+                        .text_sm()
+                        .child(self.tr("Đang kiểm tra thiết bị…", "Checking device…")),
+                )
+            })
+            .when(!fallback.is_empty(), |v| {
+                v.child(div().text_sm().child(format!(
+                    "{} · {}",
+                    self.tr("Đang dùng CPU", "Using CPU"),
+                    fallback.join(", ")
+                )))
             })
             .children(self.cuda_error.as_ref().map(|error| {
                 div()
@@ -126,7 +112,9 @@ impl Studio {
     pub(super) fn select_compute_device(&mut self, cuda: bool, cx: &mut Context<Self>) {
         if self.busy
             || self.cuda_checking
-            || (self.cuda_enabled == cuda && self.cuda_error.is_none())
+            || (self.synthesis_auto == cuda
+                && (!cuda || backend::using_cuda())
+                && self.cuda_error.is_none())
         {
             return;
         }
@@ -152,7 +140,7 @@ impl Studio {
                 state.cuda_checking = false;
                 match result {
                     Ok(()) => {
-                        state.cuda_enabled = cuda;
+                        state.synthesis_auto = cuda;
                         state.save_preferences();
                     }
                     Err(error) => state.cuda_error = Some(format!("{error:#}")),

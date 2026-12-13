@@ -115,7 +115,6 @@ impl Studio {
                     .label(self.tr("Tạo phụ đề (Whisper)", "Transcribe (Whisper)"))
                     .disabled(
                         self.busy
-                            || self.cuda_checking
                             || !has_video
                             || has_cues
                             || self.store.is_none()
@@ -212,9 +211,7 @@ impl Studio {
         };
         let root = store.root().to_owned();
         let downloaded = self.dub_downloaded_source.clone();
-        let progress = Arc::new(speech::Progress::new(
-            self.cuda_enabled && !self.whisper_cpu,
-        ));
+        let progress = Arc::new(speech::Progress::new(!self.whisper_cpu));
         self.dub_transcribe = Some(progress.clone());
         self.message = None;
         cx.notify();

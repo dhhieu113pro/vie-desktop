@@ -1,8 +1,8 @@
 # Windows speech processing on CUDA
 
-Select **Settings → Speech device → CUDA (NVIDIA GPU)**. Vie checks the CUDA provider for synthesis before saving the selection. After it succeeds, choose CUDA or CPU for Whisper and Speakers individually. Switching the main device to CPU forces all three tasks to CPU. Per-task choices are remembered for the next time CUDA is enabled.
+Open **Settings → Speech device**. Synthesis, Whisper, and Speakers each default to **Auto GPU**. Each tries CUDA first and falls back to CPU if CUDA is unavailable or the job fails. Pick **CPU** on any one dropdown to skip CUDA for just that feature. Vie remembers manual selections across restarts.
 
-The engine button shows the synthesis device. Transcription and detection display the device during processing. If a CUDA worker is missing or fails, Vie retries that task locally on CPU. Cancelling a worker stops it without a retry. The Windows CPU build continues to work without CUDA. For CPU-only packaging, the standard installer does not include the optional GPU workers.
+The engine button shows the active synthesis device. After a successful CPU retry, synthesis stays on CPU for the rest of the session. Select Auto GPU again to retry CUDA. Whisper and Speakers try CUDA again on their next run. Cancelling a worker stops it without a retry. The standard Windows installer supports CPU and does not include the optional GPU workers.
 
 Some steps always use CPU, including decoding, speaker clustering and the pitch estimate. GPU utilization varies during inference. Check the process names with NVIDIA tools. Synthesis runs in vie-desktop.exe, transcription runs in whisper-cli.exe, and speaker detection runs in vie-speakers.exe. Speaker detection can take longer on CUDA, especially for small windows of audio.
 

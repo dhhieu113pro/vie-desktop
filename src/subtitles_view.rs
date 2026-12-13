@@ -1526,9 +1526,7 @@ impl Studio {
         let requested = self.speakers.requested;
         let root = store.root().to_owned();
         let downloaded = self.dub_downloaded_source.clone();
-        let p = Arc::new(speech::Progress::new(
-            self.cuda_enabled && !self.speakers_cpu,
-        ));
+        let p = Arc::new(speech::Progress::new(!self.speakers_cpu));
         self.dub_transcribe = Some(p.clone());
         self.message = None;
         self.watch_speech(cx);
@@ -1579,7 +1577,6 @@ impl Studio {
         let requested = self.speakers.requested;
         let auto = self.tr("Tự động", "Auto");
         let count_label = self.tr("Số người nói", "Speaker count");
-        let disabled = disabled || self.cuda_checking;
         let mut panel = v_flex()
             .gap_2()
             .child(

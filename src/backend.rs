@@ -616,6 +616,10 @@ fn local_runtime() -> Result<OrtEnv> {
         .map_err(anyhow::Error::msg)
 }
 
+pub fn using_cuda() -> bool {
+    OrtEnv::gpu_enabled()
+}
+
 pub fn select_cuda(enabled: bool) -> Result<bool> {
     if enabled {
         let runtime = local_runtime().context("Could not load the ONNX Runtime library")?;

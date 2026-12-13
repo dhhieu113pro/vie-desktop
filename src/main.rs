@@ -133,7 +133,7 @@ struct Studio {
     page: Page,
     english: bool,
     appearance: Appearance,
-    cuda_enabled: bool,
+    synthesis_auto: bool,
     whisper_cpu: bool,
     speakers_cpu: bool,
     cuda_checking: bool,
@@ -376,7 +376,7 @@ impl Studio {
             page: Page::Studio,
             english: prefs.english,
             appearance: prefs.appearance,
-            cuda_enabled: false,
+            synthesis_auto: false,
             whisper_cpu: prefs.whisper_cpu,
             speakers_cpu: prefs.speakers_cpu,
             cuda_checking: false,
@@ -473,7 +473,7 @@ impl Studio {
             message,
             _subscriptions,
         };
-        if prefs.cuda {
+        if prefs.synthesis_auto {
             studio.select_compute_device(true, cx);
         }
         studio
@@ -517,7 +517,7 @@ impl Studio {
             voice: self.current_voice().to_owned(),
             language: self.language.into(),
             speed: self.speed,
-            cuda: self.cuda_enabled,
+            synthesis_auto: self.synthesis_auto,
             whisper_cpu: self.whisper_cpu,
             speakers_cpu: self.speakers_cpu,
         };

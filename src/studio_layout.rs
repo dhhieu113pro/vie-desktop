@@ -143,7 +143,7 @@ impl Studio {
         let manage = self.tr("Quản lý bộ máy", "Manage engines");
         let device = if self.cuda_checking {
             "…"
-        } else if self.cuda_enabled {
+        } else if backend::using_cuda() {
             "CUDA"
         } else {
             "CPU"

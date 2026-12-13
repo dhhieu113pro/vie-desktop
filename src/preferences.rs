@@ -24,7 +24,9 @@ pub struct Preferences {
     pub voice: String,
     pub language: String,
     pub speed: i32,
-    pub cuda: bool,
+    // Keep the existing JSON key so saved device choices survive upgrades.
+    #[serde(rename = "cuda")]
+    pub synthesis_auto: bool,
     pub whisper_cpu: bool,
     pub speakers_cpu: bool,
 }
@@ -39,7 +41,7 @@ impl Default for Preferences {
             voice: engine.default_voice().into(),
             language: engine.default_language().into(),
             speed: 100,
-            cuda: false,
+            synthesis_auto: true,
             whisper_cpu: false,
             speakers_cpu: false,
         }
@@ -98,7 +100,7 @@ mod tests {
         ] {
             let prefs: Preferences = serde_json::from_str(json).unwrap();
             assert!(prefs.english);
-            assert!(!prefs.cuda);
+            assert!(prefs.synthesis_auto && !prefs.whisper_cpu && !prefs.speakers_cpu);
             assert_eq!(prefs.appearance, Appearance::System);
         }
     }
@@ -112,7 +114,7 @@ mod tests {
             voice: "unknown".into(),
             language: "en".into(),
             speed: 525,
-            cuda: true,
+            synthesis_auto: false,
             whisper_cpu: false,
             speakers_cpu: true,
             engine: Engine::Turbo,
@@ -125,7 +127,7 @@ mod tests {
         assert_eq!(read.voice(), read.engine.default_voice());
         assert_eq!(read.language(), read.engine.default_language());
         assert_eq!(read.speed(), 100);
-        assert!(read.cuda);
+        assert!(!read.synthesis_auto);
         assert!(!read.whisper_cpu);
         assert!(read.speakers_cpu);
         std::fs::write(temp.path().join("preferences.json"), b"broken").unwrap();

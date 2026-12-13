@@ -336,10 +336,33 @@ fn synthesize(
     if backend.is_none() {
         *backend = Some(Backend::from_env()?);
     }
-    backend
-        .as_mut()
-        .expect("backend initialized")
-        .synthesize(request)
+    let engine = backend.as_mut().expect("backend initialized");
+    request.validate()?;
+    if !crate::backend::using_cuda() {
+        return engine.synthesize(request);
+    }
+    match engine.synthesize(request.clone()) {
+        Ok(audio) => Ok(audio),
+        Err(gpu_error) => {
+            // Sessions retain their original provider. Rebuild before retrying,
+            // and keep the CPU session for the remaining cues of the job.
+            crate::backend::select_cuda(false)?;
+            *backend = None;
+            let retry: Result<Artifact> = (|| {
+                let mut cpu = Backend::from_env()?;
+                let audio = cpu.synthesize(request)?;
+                *backend = Some(cpu);
+                Ok(audio)
+            })();
+            if retry.is_err() {
+                // A bad input or missing model should not disable a working GPU.
+                let _ = crate::backend::select_cuda(true);
+            }
+            retry.with_context(|| {
+                format!("CUDA synthesis failed ({gpu_error:#}) and the CPU retry failed")
+            })
+        }
+    }
 }
 
 fn read_section(
@@ -419,11 +442,13 @@ impl StudioWorker {
                     let job = match message {
                         WorkerMessage::Generate(job) => job,
                         WorkerMessage::ComputeDevice(cuda, response) => {
-                            let outcome = crate::backend::select_cuda(cuda).map(|changed| {
-                                if changed {
-                                    backend = None;
-                                }
-                            });
+                            let outcome = crate::backend::select_cuda(cuda)
+                                .or_else(|_| crate::backend::select_cuda(false))
+                                .map(|changed| {
+                                    if changed {
+                                        backend = None;
+                                    }
+                                });
                             let _ = response.send(outcome);
                             continue;
                         }
@@ -692,6 +717,26 @@ impl StudioWorker {
 mod tests {
     use super::*;
     use crate::backend::Engine;
+
+    #[test]
+    #[ignore = "Requires Turbo, a disposable VIE_DESKTOP_DATA_DIR and VIE_EXPECT_DEVICE"]
+    fn automatic_device_renders_turbo() -> Result<()> {
+        let expected = std::env::var("VIE_EXPECT_DEVICE")?;
+        let _data = std::env::var("VIE_DESKTOP_DATA_DIR")?;
+        let worker = StudioWorker::start()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        runtime.block_on(worker.compute_device(true)?)??;
+        let take = runtime.block_on(worker.render(Engine::Turbo.smoke_request())?)??;
+        assert!(take.duration > 0.);
+        let actual = if crate::backend::using_cuda() {
+            "CUDA"
+        } else {
+            "CPU"
+        };
+        println!("Turbo rendered {:.2} seconds on {actual}", take.duration);
+        assert_eq!(actual, expected);
+        Ok(())
+    }
 
     #[test]
     fn audition_with_sample_pcm_is_memory_only_and_cancellable() {
