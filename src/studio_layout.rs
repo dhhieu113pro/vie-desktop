@@ -30,8 +30,8 @@ impl Studio {
                     ),
                     (
                         Page::Clone,
-                        "Giọng tùy chỉnh",
-                        "Custom voices",
+                        "Nhân bản giọng",
+                        "Voice cloning",
                         IconName::Mic,
                     ),
                 ],
@@ -309,82 +309,7 @@ impl Studio {
         generate_in_panel: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let card = cx.theme().background;
-        let text_value = self.text.read(cx).value();
-        let char_count = text_value.chars().count();
-        let editor_height = if wide {
-            (height - px(338.)).max(px(230.))
-        } else {
-            px(226.)
-        };
-        let editor = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_3()
-            .child(
-                div()
-                    .text_2xl()
-                    .font_semibold()
-                    .child(self.tr("Đọc văn bản", "Text to speech")),
-            )
-            .child(div().text_sm().text_color(muted).child(self.tr(
-                "Viết lời đọc và chọn giọng ở bảng bên cạnh.",
-                "Write your script and choose a voice in the voice panel.",
-            )))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .p_4()
-                    .bg(card)
-                    .border_1()
-                    .border_color(border)
-                    .rounded_lg()
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().font_semibold().child(self.tr("Văn bản", "Script")))
-                            .child(
-                                Button::new("import-text")
-                                    .outline()
-                                    .icon(IconName::FileText)
-                                    .label(self.tr("Mở TXT…", "Open TXT…"))
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|s, _, window, cx| {
-                                        s.import_text(false, window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        Textarea::new(&self.text)
-                            .h(editor_height)
-                            .disabled(self.busy),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child(format!(
-                                "{} {char_count}",
-                                self.tr("Ký tự:", "Characters:")
-                            )))
-                            .child(
-                                Button::new("script-dictionary")
-                                    .ghost()
-                                    .icon(IconName::BookOpen)
-                                    .label(self.tr("Từ điển phát âm", "Pronunciation dictionary"))
-                                    .on_click(cx.listener(|state, _, _, cx| {
-                                        state.audition.stop();
-                                        state.page = Page::Dictionary;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
+        let editor = self.script_editor(wide, height, cx);
         let panel = self.voice_panel(wide, height, generate_in_panel, cx);
         if wide {
             h_flex()

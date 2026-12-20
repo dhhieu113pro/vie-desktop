@@ -187,6 +187,12 @@ pub fn remove(root: &Path, id: &str) -> Result<()> {
 }
 
 pub fn read_reference(path: &Path) -> Result<(Vec<f32>, u32)> {
+    read_audio(path, 8)
+}
+pub fn read_clip(path: &Path) -> Result<(Vec<f32>, u32)> {
+    read_audio(path, 600)
+}
+fn read_audio(path: &Path, seconds: usize) -> Result<(Vec<f32>, u32)> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= MAX_WAV_BYTES,
@@ -213,7 +219,7 @@ pub fn read_reference(path: &Path) -> Result<(Vec<f32>, u32)> {
         reader.duration() >= spec.sample_rate,
         "Choose a clip with at least one second of speech."
     );
-    let sample_limit = (spec.sample_rate as usize) * 8 * usize::from(spec.channels);
+    let sample_limit = (spec.sample_rate as usize) * seconds * usize::from(spec.channels);
     let samples = match spec.sample_format {
         SampleFormat::Int => {
             let scale = (1u64 << (spec.bits_per_sample - 1)) as f32;

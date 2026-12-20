@@ -1,12 +1,14 @@
 # Clone a voice with VieNeu Turbo
 
-1. Install **VieNeu Turbo** in **Settings**.
-2. Open **Custom Voices**, choose a reference WAV, and give the voice a name. Use clear speech with minimal background sounds; Vie uses at most the first eight seconds.
-3. Confirm that you own the voice or have permission to use it, then select **Create voice**. Noise reduction is optional.
-4. Choose **Use in Studio**. The voice is also available in the Turbo picker under **All**. Enter a different Vietnamese sentence and generate audio as usual.
+1. Install **VieNeu Turbo** under **Settings**. Open **Voice cloning** and confirm that the voice belongs to you or that the speaker has given you permission to clone it.
+2. Choose **Microphone** and press **Record**, or select **Import audio**. Recording stops after eight seconds. Choose a quiet passage with just one speaker. Use the two handles to select 1–8 seconds, ideally 3–8 seconds. Press **Play sample** to check it.
+3. Enter a voice name and choose whether to reduce noise. Edit the preview sentence and select **Create and preview**. The app saves the voice locally, then synthesizes a temporary preview. Preview speed affects only this playback.
+4. Use **Preview** to try another sentence. Choose **Use in Studio** to generate a saved take. Disclose AI-generated speech when sharing.
 
-The app creates the voice offline. It saves the derived voice codes and embedding in a separate app-owned library, not a copy of the reference WAV. The selected voice persists between launches. Deleting a voice in **Custom Voices** requires confirmation and removes only the derived entry; the reference and generated takes remain. It does not affect installed presets. History keeps the voice name on new takes, so you can still search by that name after deleting the voice. Delete the individual take from History to remove its saved name and audio.
+Vie reads up to the first ten minutes of audio. WAV input supports mono or stereo PCM and IEEE float at 8–96 kHz up to 64 MiB. MP3, M4A, FLAC, OGG and AAC decoding and preview speed changes need FFmpeg. Audio processing is local. The app uses temporary files during conversion and enrollment. The saved voice contains derived codes and an embedding. Removing it leaves earlier recordings and source files intact.
 
-Supported input: PCM or IEEE float WAV, mono or stereo, 8–96 kHz, at least one second, up to 64 MiB. This first version is file-based, Turbo-only, and has no transcript, microphone capture or upload. Dialogue speaker assignments continue to use presets.
+## Text to speech
+
+The editor counts characters, words and sentences and estimates duration. Templates and expression buttons insert text at the cursor. VieNeu Turbo supports laughs, throat clearing, sighs and a one-second pause. **Stop generation** discards the unfinished recording when the current segment finishes. Stopping a preview after voice creation leaves the saved voice available.
 
 The ordinary UI checks use test audio. The opt-in `user_journey::offline_custom_voice_journey` test requires the installed Turbo pack, the pinned runtime and G2P, a synthetic reference at `VIE_CLONE_TEST_WAV`, and an empty scratch `VIE_DESKTOP_DATA_DIR`. Run it only in an independently verified no-egress environment with `ORT_DISABLE_TELEMETRY=1` set before process startup. See the [offline runtime verification](offline-runtime.md) for how to distinguish guarded real inference from fixture tests.

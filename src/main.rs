@@ -11,6 +11,7 @@ mod audio_export_view;
 mod audition;
 mod backend;
 mod batch;
+mod clone_audio;
 mod clone_view;
 mod compose;
 mod compose_project;
@@ -28,6 +29,7 @@ mod dub_player;
 mod dub_translation;
 mod dubbing;
 mod dubbing_view;
+mod generation;
 mod gpu_speech;
 mod history_view;
 mod lecture;
@@ -38,6 +40,7 @@ mod models_view;
 mod ocr;
 mod preferences;
 mod runtime_privacy;
+mod script_editor;
 mod speakers;
 mod speech;
 mod studio;
@@ -218,6 +221,7 @@ struct Studio {
     selected_clone: Option<String>,
     custom_voices: Vec<custom_voices::Voice>,
     clone_source: Option<PathBuf>,
+    clone_ui: clone_audio::Editor,
     clone_name: Entity<InputState>,
     clone_choosing: bool,
     clone_enrolling: bool,
@@ -241,6 +245,7 @@ struct Studio {
     selected: Option<Take>,
     playback: Option<Playback>,
     transport: transport::Transport,
+    generation: Option<generation::Generation>,
     audition: audition::Audition,
     busy: bool,
     message: Option<String>,
@@ -472,11 +477,12 @@ impl Studio {
             selected_clone,
             custom_voices,
             clone_source: None,
+            clone_ui: clone_audio::Editor::new(window, prefs.english, cx),
             clone_name,
             clone_choosing: false,
             clone_enrolling: false,
             clone_consent: false,
-            clone_denoise: false,
+            clone_denoise: true,
             voice_query,
             voice_filter: voice_catalog::VoiceFilter::All,
             inline_voice_page: None,
@@ -495,6 +501,7 @@ impl Studio {
             selected: None,
             playback: None,
             transport: transport::Transport::new(window, cx),
+            generation: None,
             audition: audition::Audition::default(),
             busy: false,
             message,
@@ -641,11 +648,12 @@ impl Studio {
             speed: self.speed as f32 / 100.0,
             text: text.to_owned(),
         };
+        let control = Arc::new(generation::Control::default());
         let receiver = self
             .worker
             .as_ref()
             .ok_or_else(|| anyhow!("No synthesis worker"))
-            .and_then(|worker| worker.render(request));
+            .and_then(|worker| worker.render_tracked(request, control.clone()));
         let receiver = match receiver {
             Ok(receiver) => receiver,
             Err(err) => {
@@ -655,7 +663,17 @@ impl Studio {
             }
         };
         self.busy = true;
-        self.message = None;
+        self.begin_generation(
+            control.clone(),
+            text,
+            format!(
+                "{} · {:.2}× · WAV / MP3",
+                self.current_voice_label(),
+                self.speed as f32 / 100.
+            ),
+            false,
+            cx,
+        );
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = receiver
@@ -664,6 +682,16 @@ impl Studio {
                 .and_then(|result| result);
             let _ = this.update(cx, |state, cx| {
                 state.busy = false;
+                state.generation = None;
+                if control.stopped() {
+                    state.message = Some(
+                        state
+                            .tr("Đã dừng tạo. Không lưu bản thu.", "Stopped. No take saved.")
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
                 match outcome {
                     Ok(take) => {
                         state.playback = None;
@@ -1293,7 +1321,11 @@ impl Render for Studio {
         let can_play_take = self.selected.is_some() && self.store.is_some();
         let can_play = (can_play_take || self.audition.active())
             && !self.document_run.as_ref().is_some_and(|run| run.preparing);
-        let player = self.audio_row(play_label, playing, can_play, window, cx);
+        let player = self.generation_bar(cx).unwrap_or_else(|| {
+            self.audio_row(play_label, playing, can_play, window, cx)
+                .into_any_element()
+        });
+        let actions = self.generation_actions(cx);
         v_flex()
             .size_full()
             .bg(background)
@@ -1384,21 +1416,24 @@ impl Render for Studio {
                         .border_t_1()
                         .border_color(border)
                         .child(player)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_color(muted)
-                                        .child(detail),
-                                )
-                                .children(generate),
-                        )
+                        .children(actions)
+                        .when(self.generation.is_none(), |row| {
+                            row.child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_color(muted)
+                                            .child(detail),
+                                    )
+                                    .children(generate),
+                            )
+                        })
                         .children(self.audition_error().map(|message| {
                             div().text_sm().text_color(muted).child(message.to_owned())
                         }))

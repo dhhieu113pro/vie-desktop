@@ -554,6 +554,10 @@ fn offline_custom_voice_journey() {
     j.open("clone-reference", None);
     assert!(j.read(|s, _| s.clone_source.is_none()));
     j.open("clone-reference", Some(&reference));
+    j.until(
+        || j.read(|s, _| !s.clone_choosing && s.clone_source.is_some()),
+        "reference did not load",
+    );
     const VOICE_NAME: &str = "Synthetic QA voice";
     j.text(|s| &s.clone_name, VOICE_NAME);
     j.app

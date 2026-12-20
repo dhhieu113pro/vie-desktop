@@ -302,7 +302,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 enum Operation {
-    Single,
+    Single(std::sync::Arc<crate::generation::Control>),
     Captioned,
     Dialogue(dialogue::Job, SourceKind),
     Subtitles(subtitles::Job, String, bool),
@@ -350,6 +350,7 @@ enum WorkerMessage {
         path: PathBuf,
         name: String,
         denoise: bool,
+        control: std::sync::Arc<crate::generation::Control>,
         response: oneshot::Sender<Result<crate::custom_voices::Voice>>,
     },
     Evict(oneshot::Sender<()>),
@@ -536,6 +537,7 @@ impl StudioWorker {
                             path,
                             name,
                             denoise,
+                            control,
                             response,
                         } => {
                             let result = (|| -> Result<_> {
@@ -545,7 +547,7 @@ impl StudioWorker {
                                 backend
                                     .as_mut()
                                     .expect("backend initialized")
-                                    .enroll_turbo(&path, &name, denoise)
+                                    .enroll_turbo(&path, &name, denoise, &control)
                             })();
                             let _ = response.send(result);
                             continue;
@@ -566,8 +568,9 @@ impl StudioWorker {
                             synthesize(&mut backend, fixture, request)
                         };
                         match job.operation {
-                            Operation::Single => {
-                                let audio = say(job.request.clone())?;
+                            Operation::Single(control) => {
+                                let audio = control.render(job.request.clone(), say)?;
+                                control.begin_save()?;
                                 store.save(
                                     &job.request,
                                     audio,
@@ -629,6 +632,7 @@ impl StudioWorker {
         path: PathBuf,
         name: String,
         denoise: bool,
+        control: std::sync::Arc<crate::generation::Control>,
     ) -> Result<oneshot::Receiver<Result<crate::custom_voices::Voice>>> {
         let (response, result) = oneshot::channel();
         self.0
@@ -636,6 +640,7 @@ impl StudioWorker {
                 path,
                 name,
                 denoise,
+                control,
                 response,
             })
             .map_err(|_| anyhow!("The synthesis worker stopped"))?;
@@ -675,7 +680,14 @@ impl StudioWorker {
     }
 
     pub fn render(&self, request: Request) -> Result<oneshot::Receiver<Result<Take>>> {
-        self.submit(request, Operation::Single)
+        self.render_tracked(request, Default::default())
+    }
+    pub fn render_tracked(
+        &self,
+        request: Request,
+        control: std::sync::Arc<crate::generation::Control>,
+    ) -> Result<oneshot::Receiver<Result<Take>>> {
+        self.submit(request, Operation::Single(control))
     }
 
     pub fn captioned(&self, request: Request) -> Result<oneshot::Receiver<Result<Take>>> {

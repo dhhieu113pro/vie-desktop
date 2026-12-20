@@ -662,7 +662,9 @@ impl Backend {
         reference: &std::path::Path,
         name: &str,
         denoise: bool,
+        control: &crate::generation::Control,
     ) -> Result<crate::custom_voices::Voice> {
+        anyhow::ensure!(!control.stopped(), "Stopped");
         let (source, models) = self.roots.resolve(Engine::Turbo);
         if source == crate::models::Source::Missing {
             bail!("Install VieNeu Turbo in Setup before creating a custom voice.");
@@ -686,6 +688,7 @@ impl Backend {
             vieneu::enroll::enroll_clip(&inventory, &mut assets, &audio, sample_rate, denoise)
         }
         .map_err(anyhow::Error::msg)?;
+        control.begin_save()?;
         crate::custom_voices::save(&self.data_root, name, pack)
     }
 
@@ -759,14 +762,18 @@ impl Backend {
         let voice = request.voice.as_str();
         let (pcm, sample_rate) = match self.loaded.as_mut() {
             Some(LoadedEngine::Turbo(engine)) => {
-                let (pcm, _frames) = if crate::custom_voices::is_id(voice) {
-                    let pack = crate::custom_voices::load(&self.data_root, voice)?;
-                    engine.synthesize_pack(text, pack)
-                } else {
-                    engine.synthesize(text, voice, &models_root)
-                }
-                .map_err(anyhow::Error::msg)?;
-                (pcm, vieneu::engine::EngineKind::Turbo.sample_rate())
+                let rate = vieneu::engine::EngineKind::Turbo.sample_rate();
+                let pcm = with_pauses(text, rate, |part| {
+                    let (pcm, _) = if crate::custom_voices::is_id(voice) {
+                        let pack = crate::custom_voices::load(&self.data_root, voice)?;
+                        engine.synthesize_pack(part, pack)
+                    } else {
+                        engine.synthesize(part, voice, &models_root)
+                    }
+                    .map_err(anyhow::Error::msg)?;
+                    Ok(pcm)
+                })?;
+                (pcm, rate)
             }
             Some(LoadedEngine::Kokoro(engine)) => (
                 engine
@@ -786,7 +793,36 @@ impl Backend {
     }
 }
 
-fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Artifact> {
+fn with_pauses(
+    text: &str,
+    rate: u32,
+    mut synthesize: impl FnMut(&str) -> Result<Vec<f32>>,
+) -> Result<Vec<f32>> {
+    let mut audio = Vec::new();
+    if text.matches("[nghỉ 1s]").count() > 120 {
+        bail!("Too many pauses in one recording.");
+    }
+    for (i, part) in text.split("[nghỉ 1s]").enumerate() {
+        if i > 0 {
+            audio.resize(audio.len() + rate as usize, 0.);
+        }
+        if !part.trim().is_empty() {
+            audio.extend(synthesize(part.trim())?);
+        }
+    }
+    Ok(audio)
+}
+
+#[test]
+fn explicit_pause_is_silence_not_spoken() {
+    let audio = with_pauses("A [nghỉ 1s] B", 3, |s| {
+        Ok(vec![if s == "A" { 1. } else { 2. }])
+    })
+    .unwrap();
+    assert_eq!(audio, [1., 0., 0., 0., 2.]);
+}
+
+pub(super) fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Artifact> {
     if samples.is_empty() || sample_rate == 0 {
         bail!("The engine returned no usable audio.");
     }

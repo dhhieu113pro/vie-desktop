@@ -140,18 +140,44 @@ impl Studio {
         if self.busy || self.audition.pending.is_some() || self.page != Page::Studio {
             return;
         }
+        self.start_preview(
+            id,
+            voice.name,
+            request(self.engine, self.language, voice, self.english),
+            1.,
+            cx,
+        );
+    }
+
+    pub(super) fn play_clone_sample(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.audition.stop();
+        let (tx, rx) = futures_channel::oneshot::channel();
+        let _ = tx.send(Ok(bytes));
+        self.await_demo(
+            "reference",
+            self.tr("Đoạn mẫu", "Reference"),
+            rx,
+            Arc::new(AtomicBool::new(false)),
+            1.,
+            cx,
+        );
+    }
+
+    pub(super) fn start_preview(
+        &mut self,
+        id: &'static str,
+        name: &'static str,
+        req: Request,
+        speed: f32,
+        cx: &mut Context<Self>,
+    ) {
         self.audition.stop();
         let cancel = Arc::new(AtomicBool::new(false));
         let receiver = self
             .worker
             .as_ref()
             .ok_or_else(|| anyhow!("No synthesis worker"))
-            .and_then(|worker| {
-                worker.audition(
-                    request(self.engine, self.language, voice, self.english),
-                    cancel.clone(),
-                )
-            });
+            .and_then(|worker| worker.audition(req, cancel.clone()));
         let receiver = match receiver {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -159,9 +185,36 @@ impl Studio {
                 return;
             }
         };
+        self.await_demo(id, name, receiver, cancel, speed, cx);
+    }
+    fn await_demo(
+        &mut self,
+        id: &'static str,
+        name: &'static str,
+        receiver: futures_channel::oneshot::Receiver<Result<Vec<u8>>>,
+        cancel: Arc<AtomicBool>,
+        speed: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let page = self.page;
+        let tracking = if id == "clone-preview" {
+            let control = Arc::new(generation::Control::default());
+            let text = self.clone_ui.text.read(cx).value().to_string();
+            self.begin_generation(
+                control.clone(),
+                &text,
+                format!("{name} · {speed:.2}×"),
+                true,
+                cx,
+            );
+            Some(control)
+        } else {
+            None
+        };
+        self.audition.error = None;
         self.audition.pending = Some(Pending {
             voice: id,
-            name: voice.name,
+            name,
             cancelled: cancel.clone(),
         });
         cx.notify();
@@ -170,14 +223,29 @@ impl Studio {
                 .await
                 .map_err(|_| anyhow!("The synthesis worker stopped"))
                 .and_then(|result| result);
+            let result = if (speed - 1.).abs() > 0.001 {
+                cx.background_executor()
+                    .spawn(async move { crate::clone_audio::tempo(result?, speed) })
+                    .await
+            } else {
+                result
+            };
             let playing = this
                 .update(cx, |state, cx| {
+                    if tracking.as_ref().is_some_and(|token| {
+                        state
+                            .generation
+                            .as_ref()
+                            .is_some_and(|g| Arc::ptr_eq(token, &g.control))
+                    }) {
+                        state.generation = None;
+                    }
                     let item = state.audition.finish(&cancel);
                     cx.notify();
                     let Some(item) = item else {
                         return false;
                     };
-                    if state.busy || state.page != Page::Studio {
+                    if state.busy || state.page != page {
                         return false;
                     }
                     match result.and_then(|wav| Playback::from_wav(wav)) {
