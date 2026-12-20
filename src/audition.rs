@@ -25,6 +25,9 @@ struct Playing {
 }
 
 impl Audition {
+    pub(super) fn preview(&self) -> Option<&Playback> {
+        self.playing.as_ref().map(|v| &v.playback)
+    }
     fn loading(&self) -> Option<&Pending> {
         self.pending
             .as_ref()
@@ -182,6 +185,7 @@ impl Studio {
                             if let Some(take) = &state.playback {
                                 take.sink.pause();
                             }
+                            playback.sink.set_volume(state.transport.gain());
                             playback.sink.play();
                             state.audition.playing = Some(Playing {
                                 voice: item.voice,
@@ -203,10 +207,11 @@ impl Studio {
             }
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(250))
+                    .timer(std::time::Duration::from_millis(80))
                     .await;
                 let done = this.update(cx, |state, cx| {
                     if let Some(item) = &state.audition.playing {
+                        cx.notify();
                         // Superseded or stopped playback is never cleared by an old watcher.
                         if state.audition_token_matches(&cancel) && item.playback.sink.empty() {
                             state.audition.playing = None;

@@ -1,7 +1,35 @@
 use super::*;
 use gpui_kit::component::input::Input;
+use gpui_kit::{
+    assets::IconName,
+    component::{Icon, Selectable},
+};
 
 impl Studio {
+    pub(super) fn take_voice_label<'a>(&'a self, take: &'a Take) -> &'a str {
+        take.voice_name
+            .as_deref()
+            .or_else(|| {
+                self.custom_voices
+                    .iter()
+                    .find(|v| v.id == take.voice)
+                    .map(|v| v.name.as_str())
+            })
+            .or_else(|| {
+                Engine::ALL
+                    .into_iter()
+                    .find(|e| e.label() == take.engine)
+                    .and_then(|engine| {
+                        engine
+                            .voices()
+                            .iter()
+                            .find(|v| v.id == take.voice)
+                            .map(|v| voice_catalog::row(engine, v).name)
+                    })
+            })
+            .unwrap_or(&take.voice)
+    }
+
     pub(super) fn history(
         &mut self,
         wide: bool,
@@ -9,21 +37,15 @@ impl Studio {
     ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let query = self.history_query.read(cx).value().trim().to_lowercase();
-        let mut list = v_flex().gap_2().child(Input::new(&self.history_query));
+        let mut list = v_flex()
+            .id("history-scroll")
+            .gap_1()
+            .max_h(px(if wide { 490. } else { 224. }))
+            .overflow_y_scroll();
         let mut count = 0;
         let mut selected = None;
         for (i, take) in self.takes.iter().enumerate() {
-            // A new take owns its label; older takes can still use a voice that is present.
-            let voice_label = take
-                .voice_name
-                .as_deref()
-                .or_else(|| {
-                    self.custom_voices
-                        .iter()
-                        .find(|voice| voice.id == take.voice)
-                        .map(|voice| voice.name.as_str())
-                })
-                .unwrap_or(&take.voice);
+            let voice_label = self.take_voice_label(take);
             if !query.is_empty()
                 && ![
                     take.excerpt.as_str(),
@@ -45,23 +67,72 @@ impl Studio {
                 selected = Some((i, take, voice_label));
             }
             let entry = take.clone();
-            let mut row = Button::new(("take", i))
+            let kind = if take.has_subtitles {
+                self.tr("Lồng tiếng", "Dub")
+            } else {
+                self.tr("Giọng đọc", "Speech")
+            };
+            let icon = if take.has_subtitles {
+                IconName::Clapperboard
+            } else {
+                IconName::Mic
+            };
+            let row = Button::new(("take", i))
+                .ghost()
+                .selected(active)
                 .w_full()
+                .h(px(58.))
+                .flex_shrink_0()
                 .accessibility_label(take.excerpt.clone())
                 .child(
-                    v_flex()
+                    h_flex()
+                        .gap_3()
                         .w_full()
                         .min_w_0()
-                        .items_start()
-                        .child(div().max_w_full().truncate().child(take.excerpt.clone()))
+                        .child(
+                            h_flex()
+                                .size(px(32.))
+                                .rounded_md()
+                                .bg(cx.theme().muted)
+                                .flex_shrink_0()
+                                .justify_center()
+                                .child(Icon::new(icon)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_start()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .truncate()
+                                        .font_semibold()
+                                        .child(take.excerpt.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .max_w_full()
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · {} · #{}",
+                                            kind,
+                                            take.engine,
+                                            self.takes.len() - i
+                                        )),
+                                ),
+                        )
                         .child(
                             div()
                                 .text_xs()
-                                .child(format!("{} · {:.1} s", take.engine, take.duration)),
+                                .text_color(muted)
+                                .child(transport::clock(take.duration)),
                         ),
                 )
                 .on_click(cx.listener(move |s, _, _, cx| s.select(entry.clone(), cx)));
-            row = if active { row.primary() } else { row.outline() };
             list = list.child(row);
         }
         if count == 0 {
@@ -80,15 +151,121 @@ impl Studio {
             let (restore, delete) = (take.clone(), take.clone());
             v_flex()
                 .gap_3()
-                .child(div().font_semibold().child(take.excerpt.clone()))
-                .child(div().text_sm().text_color(muted).child(format!(
-                    "{} · {} · {:.1} s",
-                    take.engine, voice_label, take.duration
-                )))
-                .child(div().text_sm().text_color(muted).child(self.tr(
-                    "Dùng thanh phát bên dưới để nghe hoặc xuất tệp.",
-                    "Use the player below to listen or export.",
-                )))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_lg()
+                                .font_semibold()
+                                .truncate()
+                                .child(take.excerpt.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(format!("#{}", self.takes.len() - i)),
+                        ),
+                )
+                .child(
+                    h_flex().gap_2().flex_wrap().children(
+                        [
+                            take.engine.clone(),
+                            voice_label.to_owned(),
+                            transport::clock(take.duration),
+                        ]
+                        .into_iter()
+                        .map(|label| {
+                            div()
+                                .text_xs()
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .bg(cx.theme().muted)
+                                .child(label)
+                        }),
+                    ),
+                )
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .pt_3()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(if take.has_subtitles {
+                            self.tr("PHỤ ĐỀ", "CAPTIONS")
+                        } else {
+                            self.tr("VĂN BẢN", "SCRIPT")
+                        }),
+                )
+                .child({
+                    let cues = self.transport.cues();
+                    let duration = take.duration;
+                    let position = self
+                        .playback
+                        .as_ref()
+                        .filter(|p| !p.sink.empty())
+                        .map(|p| p.sink.get_pos().as_millis() as u64);
+                    let active = position
+                        .and_then(|ms| cues.iter().position(|c| c.start_ms <= ms && ms < c.end_ms));
+                    if let Some(index) = active
+                        && self.playback.as_ref().is_some_and(|p| !p.sink.is_paused())
+                    {
+                        self.history_cues.scroll_to_item(index);
+                    }
+                    v_flex()
+                        .id(("history-script", i))
+                        .max_h(px(268.))
+                        .gap_1()
+                        .track_scroll(&self.history_cues)
+                        .overflow_y_scroll()
+                        .text_sm()
+                        .when(cues.is_empty(), |body| {
+                            body.child(
+                                self.transport
+                                    .script()
+                                    .unwrap_or_else(|| take.excerpt.clone()),
+                            )
+                        })
+                        .children(cues.iter().enumerate().map(|(index, cue)| {
+                            let start = cue.start_ms as f64 / 1000.;
+                            let hover = cx.theme().muted;
+                            let current = active == Some(index);
+                            h_flex()
+                                .id(("history-cue", index))
+                                .gap_2()
+                                .items_start()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(current, |row| row.bg(cx.theme().muted))
+                                .hover(move |row| row.bg(hover))
+                                .child(
+                                    div()
+                                        .w(px(38.))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(transport::clock(start)),
+                                )
+                                .child(div().flex_1().min_w_0().child(cue.text.clone()))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if duration > 0. {
+                                        s.seek_audio((start / duration).clamp(0., 1.) as f32, cx);
+                                        if s.playback.as_ref().is_some_and(|p| p.sink.is_paused()) {
+                                            s.play(cx);
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                        }))
+                })
                 .child(
                     h_flex()
                         .gap_2()
@@ -129,7 +306,10 @@ impl Studio {
             workspace::panel(
                 "history-list-panel",
                 &format!("{} ({count})", self.tr("Lịch sử", "History")),
-                list,
+                v_flex()
+                    .gap_3()
+                    .child(Input::new(&self.history_query))
+                    .child(list),
                 cx,
             ),
             workspace::panel(

@@ -23,12 +23,6 @@ impl Studio {
                 &[
                     (Page::Studio, "Đọc văn bản", "Text to speech", IconName::Mic),
                     (
-                        Page::Lecture,
-                        "Bài giảng",
-                        "Lecture",
-                        IconName::Presentation,
-                    ),
-                    (
                         Page::Subtitles,
                         "Phụ đề & lồng tiếng",
                         "Subtitles & dub",
@@ -40,15 +34,6 @@ impl Studio {
                         "Custom voices",
                         IconName::Mic,
                     ),
-                    (Page::Dialogue, "Hội thoại", "Dialogue", IconName::Users),
-                    (
-                        Page::Documents,
-                        "Đọc tài liệu",
-                        "Documents",
-                        IconName::FileText,
-                    ),
-                    (Page::Batch, "Tạo hàng loạt", "Batch", IconName::ListOrdered),
-                    (Page::Compose, "Dựng video", "Compose video", IconName::Film),
                 ],
             ),
             (
@@ -121,6 +106,12 @@ impl Studio {
                         .child(row)
                         .on_click(cx.listener(move |state, _, _, cx| {
                             state.audition.stop();
+                            if page == Page::History
+                                && state.selected.is_none()
+                                && let Some(take) = state.takes.first().cloned()
+                            {
+                                state.select(take, cx);
+                            }
                             if page == Page::Subtitles {
                                 state.show_videos(cx);
                             }

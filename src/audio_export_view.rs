@@ -18,7 +18,7 @@ impl Studio {
             .on_click(cx.listener(|s, _, _, cx| s.export_mp3(cx)))
     }
 
-    fn export_mp3(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn export_mp3(&mut self, cx: &mut Context<Self>) {
         if self.mp3_exporting || self.deleting {
             return;
         }

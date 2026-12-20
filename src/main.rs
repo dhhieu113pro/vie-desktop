@@ -45,6 +45,7 @@ mod studio_layout;
 mod subtitles;
 mod subtitles_view;
 mod text_import;
+mod transport;
 #[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
 mod ui_smoke;
 #[cfg(all(test, target_os = "linux", feature = "ui-smoke"))]
@@ -101,16 +102,24 @@ enum Page {
 
 struct Playback {
     sink: Sink,
+    duration: f64,
+    preview: Arc<[f32]>,
     _stream: OutputStream,
 }
 
 impl Playback {
     fn open(path: PathBuf) -> Result<Self> {
-        Self::with_source(Decoder::try_from(File::open(path)?)?, false)
+        Self::with_source_from_file(path, false)
+    }
+    fn with_source_from_file(path: PathBuf, paused: bool) -> Result<Self> {
+        Self::with_source(Decoder::try_from(File::open(path)?)?, paused)
     }
 
     fn from_wav(wav: Vec<u8>) -> Result<Self> {
-        Self::with_source(Self::decode_wav(wav)?, true)
+        let preview = transport::envelope(Cursor::new(&wav)).unwrap_or_default();
+        let mut p = Self::with_source(Self::decode_wav(wav)?, true)?;
+        p.preview = preview;
+        Ok(p)
     }
 
     fn decode_wav(wav: Vec<u8>) -> Result<Decoder<Cursor<Vec<u8>>>> {
@@ -123,9 +132,12 @@ impl Playback {
         if paused {
             sink.pause();
         }
+        let duration = source.total_duration().unwrap_or_default().as_secs_f64();
         sink.append(source);
         Ok(Self {
             sink,
+            duration,
+            preview: Arc::default(),
             _stream: stream,
         })
     }
@@ -224,9 +236,11 @@ struct Studio {
     worker: Option<StudioWorker>,
     takes: Vec<Take>,
     history_query: Entity<InputState>,
+    history_cues: ScrollHandle,
     deleting: bool,
     selected: Option<Take>,
     playback: Option<Playback>,
+    transport: transport::Transport,
     audition: audition::Audition,
     busy: bool,
     message: Option<String>,
@@ -476,9 +490,11 @@ impl Studio {
             worker,
             takes,
             history_query,
+            history_cues: ScrollHandle::new(),
             deleting: false,
             selected: None,
             playback: None,
+            transport: transport::Transport::new(window, cx),
             audition: audition::Audition::default(),
             busy: false,
             message,
@@ -1113,6 +1129,7 @@ impl Studio {
         self.playback = None;
         match Playback::open(store.wav(take)) {
             Ok(playback) => {
+                playback.sink.set_volume(self.transport.gain());
                 self.playback = Some(playback);
                 self.message = None;
                 self.watch_playback(cx);
@@ -1126,11 +1143,13 @@ impl Studio {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(400))
+                    .timer(std::time::Duration::from_millis(80))
                     .await;
                 let done = this.update(cx, |state, cx| {
                     let done = state.playback.as_ref().is_none_or(|p| p.sink.empty());
-                    cx.notify();
+                    if done || state.playback.as_ref().is_some_and(|p| !p.sink.is_paused()) {
+                        cx.notify();
+                    }
                     done
                 });
                 if done.unwrap_or(true) {
@@ -1212,6 +1231,7 @@ impl Studio {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_wave(cx);
         let viewport = window.viewport_size();
         if self.page == Page::Subtitles && self.dub_player.fullscreen && window.is_fullscreen() {
             return v_flex()
@@ -1231,7 +1251,7 @@ impl Render for Studio {
         let sidebar = cx.theme().muted;
         let rail = viewport.width < px(700.);
         let navigation = self.cit_navigation(rail, cx);
-        let (play_label, detail) = {
+        let (play_label, detail, playing) = {
             let p = self.playback.as_ref();
             let playing = p.is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
             let label = if self.audition.active() {
@@ -1244,9 +1264,9 @@ impl Render for Studio {
             let detail = self
                 .selected
                 .as_ref()
-                .map(|take| format!("{} · {:.1} s", take.engine, take.duration))
+                .map(|take| format!("{} · {}", self.take_voice_label(take), take.engine))
                 .unwrap_or_else(|| self.tr("Chưa chọn bản thu", "No take selected").into());
-            (label, self.audition_detail().unwrap_or(detail))
+            (label, self.audition_detail().unwrap_or(detail), playing)
         };
         let body = match self.page {
             Page::Studio => self
@@ -1273,48 +1293,7 @@ impl Render for Studio {
         let can_play_take = self.selected.is_some() && self.store.is_some();
         let can_play = (can_play_take || self.audition.active())
             && !self.document_run.as_ref().is_some_and(|run| run.preparing);
-        let transport_progress = self
-            .selected
-            .as_ref()
-            .filter(|_| !self.audition.active())
-            .map(|take| {
-                let duration = take.duration.max(0.);
-                let elapsed = self.playback.as_ref().map_or(0., |p| {
-                    if p.sink.empty() {
-                        duration
-                    } else {
-                        p.sink.get_pos().as_secs_f64().min(duration)
-                    }
-                });
-                let fraction = if duration > 0. {
-                    (elapsed / duration).clamp(0., 1.) as f32
-                } else {
-                    0.
-                };
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div().h(px(4.)).flex_1().rounded_full().bg(border).child(
-                            div()
-                                .h_full()
-                                .w(relative(fraction))
-                                .rounded_full()
-                                .bg(foreground),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{elapsed:.1} / {duration:.1} s")),
-                    )
-            });
-        let export_subtitle = self.selected.as_ref().filter(|t| t.has_subtitles).map(|_| {
-            Button::new("export-srt")
-                .outline()
-                .label(self.tr("Xuất SRT", "Export SRT"))
-                .on_click(cx.listener(|s, _, _, cx| s.export(true, cx)))
-        });
+        let player = self.audio_row(play_label, playing, can_play, window, cx);
         v_flex()
             .size_full()
             .bg(background)
@@ -1398,35 +1377,28 @@ impl Render for Studio {
             .when(self.page != Page::Subtitles, |root| {
                 root.child(
                     v_flex()
-                        .px_5()
-                        .py_3()
-                        .gap_2()
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_2()
+                        .gap_1()
                         .border_t_1()
                         .border_color(border)
+                        .child(player)
                         .child(
                             h_flex()
-                                .gap_3()
+                                .gap_2()
                                 .flex_wrap()
                                 .child(
-                                    Button::new("play")
-                                        .outline()
-                                        .label(play_label)
-                                        .disabled(!can_play)
-                                        .on_click(cx.listener(|s, _, _, cx| s.play(cx))),
+                                    div()
+                                        .text_xs()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(muted)
+                                        .child(detail),
                                 )
-                                .child(div().flex_1().text_sm().text_color(muted).child(detail))
-                                .child(
-                                    Button::new("export")
-                                        .outline()
-                                        .label(self.tr("Xuất WAV", "Export WAV"))
-                                        .disabled(!can_play_take)
-                                        .on_click(cx.listener(|s, _, _, cx| s.export(false, cx))),
-                                )
-                                .child(self.export_mp3_button(cx))
-                                .children(export_subtitle)
                                 .children(generate),
                         )
-                        .children(transport_progress)
                         .children(self.audition_error().map(|message| {
                             div().text_sm().text_color(muted).child(message.to_owned())
                         }))

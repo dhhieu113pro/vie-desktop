@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::{Context as _, ensure};
 use gpui_kit::component::Selectable;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use std::{
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ pub(super) struct Player {
     pub frame: Option<Arc<RenderImage>>,
     dubbed: bool,
     captions: bool,
-    muted: bool,
+
     dragging: bool,
     pending: Option<Arc<AtomicBool>>,
     running: Option<Running>,
@@ -60,7 +60,7 @@ impl Player {
             frame: None,
             dubbed: false,
             captions: true,
-            muted: false,
+
             dragging: false,
             pending: None,
             running: None,
@@ -232,6 +232,41 @@ impl Studio {
             .map_or(0, |preview| preview.duration_ms)
     }
 
+    pub(super) fn video_wave_path(&self) -> Option<PathBuf> {
+        if self.dub_player.dubbed {
+            self.dub_current_take()
+                .zip(self.store.as_ref())
+                .map(|(t, s)| s.wav(t))
+        } else {
+            self.dub_player
+                .source_audio
+                .as_ref()
+                .filter(|a| a.has_audio)
+                .map(|a| a.path())
+        }
+    }
+    pub(super) fn apply_video_volume(&self) {
+        if let Some(audio) = self
+            .dub_player
+            .running
+            .as_ref()
+            .and_then(|p| p.audio.as_ref())
+        {
+            let take = self
+                .dub_player
+                .dubbed
+                .then(|| self.selected.as_ref())
+                .flatten()
+                .map(|t| (t.id.as_str(), self.dub_player.take_captions.as_slice()));
+            audio.sink.set_volume(
+                if self.speakers.audible(self.dub_player.position_ms, take) {
+                    self.transport.gain()
+                } else {
+                    0.
+                },
+            );
+        }
+    }
     fn dub_current_take(&self) -> Option<&Take> {
         self.selected.as_ref().filter(|take| take.has_subtitles)
     }
@@ -481,9 +516,7 @@ impl Studio {
                             _ => None,
                         };
                         if let Some(audio) = &audio {
-                            audio
-                                .sink
-                                .set_volume(if state.dub_player.muted { 0. } else { 1. });
+                            audio.sink.set_volume(state.transport.gain());
                         }
                         Ok(Running {
                             token: cancel.clone(),
@@ -581,10 +614,10 @@ impl Studio {
             } else {
                 None
             };
-            let volume = if self.dub_player.muted || !self.speakers.audible(position, take) {
+            let volume = if !self.speakers.audible(position, take) {
                 0.
             } else {
-                1.
+                self.transport.gain()
             };
             if audio.sink.volume() != volume {
                 audio.sink.set_volume(volume)
@@ -726,13 +759,7 @@ impl Studio {
                     .px_3()
                     .py_2()
                     .child(
-                        Button::new("dub-player-play")
-                            .outline()
-                            .label(if playing {
-                                self.tr("Tạm dừng", "Pause")
-                            } else {
-                                self.tr("Phát", "Play")
-                            })
+                        transport::play_button("dub-player-play", playing, false)
                             .accessibility_label(if playing {
                                 self.tr("Tạm dừng video", "Pause video")
                             } else {
@@ -748,13 +775,16 @@ impl Studio {
                     } else {
                         format!("{} / {}", label(position), label(duration))
                     }))
-                    .child(
-                        div().flex_1().min_w(px(45.)).child(
-                            Slider::new(&self.dub_player.seek)
-                                .disabled(duration == 0)
-                                .accessibility_label(self.tr("Vị trí video", "Video position")),
-                        ),
-                    )
+                    .child(self.waveform(
+                        &self.dub_player.seek,
+                        if let SliderValue::Single(v) = self.dub_player.seek.read(cx).value() {
+                            v / 1000.
+                        } else {
+                            0.
+                        },
+                        duration > 0,
+                        cx,
+                    ))
                     .child(
                         Button::new("dub-player-cc")
                             .ghost()
@@ -767,26 +797,7 @@ impl Studio {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Button::new("dub-player-mute")
-                            .ghost()
-                            .label(if self.dub_player.muted {
-                                self.tr("Bật tiếng", "Unmute")
-                            } else {
-                                self.tr("Tắt tiếng", "Mute")
-                            })
-                            .disabled(duration == 0)
-                            .on_click(cx.listener(|state, _, _, cx| {
-                                let player = &mut state.dub_player;
-                                player.muted = !player.muted;
-                                if let Some(audio) =
-                                    player.running.as_ref().and_then(|r| r.audio.as_ref())
-                                {
-                                    audio.sink.set_volume(if player.muted { 0. } else { 1. });
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                    .child(self.volume_controls(true, cx)),
             )
     }
 }

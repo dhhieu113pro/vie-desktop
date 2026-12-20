@@ -609,6 +609,7 @@ impl Studio {
                         }
                         match audio.context("No take store").and_then(Playback::open) {
                             Ok(playback) => {
+                                playback.sink.set_volume(state.transport.gain());
                                 state.playback = Some(playback);
                                 state.watch_reading_section(token, cx);
                             }

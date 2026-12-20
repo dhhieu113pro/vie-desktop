@@ -69,7 +69,13 @@ impl Journey {
     }
 
     fn visit(&mut self, page: Page) {
-        self.click(("page", page as usize));
+        self.app
+            .update_window(self.window, |_, window, app| {
+                window.render_frame(app);
+                ui_smoke::visit_page(&self.studio, page, window, app);
+            })
+            .unwrap();
+        self.app.run_until_parked();
         assert!(self.app.read(|cx| self.studio.read(cx).page == page));
     }
 
@@ -115,6 +121,13 @@ impl Journey {
             path.map(|p| vec![p.to_owned()])
         });
         self.app.run_until_parked();
+    }
+
+    fn save_audio(&mut self, index: usize, label: &str, path: &Path) {
+        self.select_menu_item("export", index, label);
+        self.app
+            .simulate_new_path_selection(|_| Some(path.to_owned()));
+        self.until(|| path.is_file(), "audio export failed");
     }
 
     fn save_as(&mut self, button: impl Into<ElementId>, path: &Path) {
@@ -234,9 +247,9 @@ fn offline_user_journey() {
     j.generate("generate", 1);
     let studio_take = j.read(|s, _| s.selected.as_ref().unwrap().id.clone());
     let wav = dir.join("studio.wav");
-    j.save_as("export", &wav);
+    j.save_audio(0, "WAV", &wav);
     assert!(hound::WavReader::open(&wav).unwrap().duration() > 0);
-    j.save_as("export-mp3", &dir.join("studio.mp3"));
+    j.save_audio(1, "MP3", &dir.join("studio.mp3"));
     println!(
         "03 STUDIO: canceled import, imported TXT, selected preset and adjusted speed, generated WAV/MP3"
     );
@@ -340,7 +353,7 @@ fn offline_user_journey() {
         2
     );
     j.generate("generate-dialogue", 1);
-    j.save_as("export", &dir.join("dialogue.wav"));
+    j.save_audio(0, "WAV", &dir.join("dialogue.wav"));
     println!("05 DIALOGUE: typed a script, added a speaker, generated and saved joined audio");
 
     j.visit(Page::Subtitles);
@@ -352,7 +365,7 @@ fn offline_user_journey() {
         "SRT not imported",
     );
     j.generate("generate-srt", 1);
-    j.save_as("export-srt", &dir.join("adjusted.srt"));
+    j.save_as("dub-export-srt", &dir.join("adjusted.srt"));
     j.save_as("video-export", &dir.join("dubbed.mp4"));
     println!(
         "06 SUBTITLES AND DUB: selected source MP4, imported SRT, generated and exported captioned MP4"

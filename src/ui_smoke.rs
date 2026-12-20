@@ -2,6 +2,25 @@
 use super::*;
 use gpui_kit::test::TestWindowExt;
 
+// Keep workflow coverage for pages that are hidden in the first release.
+pub(super) fn visit_page(studio: &Entity<Studio>, page: Page, window: &mut Window, app: &mut App) {
+    let id = ("page", page as usize);
+    match page {
+        Page::Lecture | Page::Dialogue | Page::Documents | Page::Batch | Page::Compose => {
+            assert!(window.try_find(id).is_none(), "hidden sidebar item {id:?}");
+            studio.update(app, |state, cx| {
+                state.audition.stop();
+                state.page = page;
+                cx.notify();
+            });
+            window.render_frame(app);
+        }
+        _ => {
+            window.click(id, app);
+        }
+    }
+}
+
 pub(super) fn fixture_audio(_request: Request) -> Result<backend::Artifact> {
     let mut wav = Cursor::new(Vec::new());
     {
@@ -128,7 +147,7 @@ fn cit_workspace_smoke() {
             let mut saved: Option<PathBuf> = None;
             app.update_window(handle, |_, window, app| {
                 window.render_frame(app);
-                window.click(("page", page as usize), app);
+                visit_page(&entity, page, window, app);
                 assert!(entity.read(app).page == page, "navigation failed: {slug}");
                 if page == Page::Subtitles {
                     window.click("video-subtitles", app);
