@@ -12,6 +12,8 @@ pub(super) struct ReadingRun {
     times: studio::SentenceTimes,
     /// Samples heard so far from the live player.
     played: Arc<std::sync::atomic::AtomicU64>,
+    /// Tells the worker to give up on this run.
+    stop: Arc<std::sync::atomic::AtomicBool>,
     /// The sentence last scrolled into view.
     shown: std::cell::Cell<Option<usize>>,
     cancelled: bool,
@@ -216,7 +218,11 @@ impl Studio {
                     at.min(take.duration),
                     take.duration
                 )),
-                None => p.live.then(|| format!("{at:.1} s")),
+                // Seconds of speech heard, not counting the wait for it.
+                None => self.document_run.as_ref().filter(|_| p.live).map(|run| {
+                    let played = run.played.load(std::sync::atomic::Ordering::Relaxed);
+                    format!("{:.1} s", played as f64 / f64::from(live_audio::RATE))
+                }),
             }
         });
         let content = v_flex()
@@ -310,12 +316,18 @@ impl Studio {
             .when(
                 self.document_run.as_ref().is_some_and(|run| run.preparing),
                 |view| {
-                    view.child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(self.tr("Đang tạo âm thanh…", "Preparing audio…")),
-                    )
+                    view.child(div().text_sm().text_color(muted).child(
+                        if self.document_run.as_ref().is_some_and(|run| {
+                            run.played.load(std::sync::atomic::Ordering::Relaxed) == 0
+                        }) {
+                            self.tr(
+                                "Đang chuẩn bị giọng đọc…",
+                                "Preparing the voice. No sound yet…",
+                            )
+                        } else {
+                            self.tr("Đang tạo âm thanh…", "Preparing audio…")
+                        },
+                    ))
                 },
             )
             .when(active && position.is_some(), |view| {
@@ -446,6 +458,17 @@ impl Studio {
                         state.document_page = 0;
                         state.page = Page::Documents;
                         state.message = warning.map(|error| format!("{error:#}"));
+                        if state.engine == Engine::Turbo
+                            && let Some(worker) = &state.worker
+                        {
+                            worker.preload(Request {
+                                engine: state.engine,
+                                voice: state.current_voice().to_owned(),
+                                language: Some(state.language.into()),
+                                speed: state.speed as f32 / 100.0,
+                                text: "Xin chào.".into(),
+                            });
+                        }
                     }
                     Ok(None) => {}
                     Err(err) => state.message = Some(format!("{err:#}")),
@@ -525,7 +548,11 @@ impl Studio {
         let run = self.document_run.as_ref()?;
         let playback = self.playback.as_ref()?;
         let at = if playback.live {
-            run.played.load(std::sync::atomic::Ordering::Relaxed)
+            // Nothing to mark until the first sound.
+            match run.played.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => return None,
+                played => played,
+            }
         } else {
             (playback.sink.get_pos().as_secs_f64() * f64::from(live_audio::RATE)) as u64
         };
@@ -584,6 +611,7 @@ impl Studio {
             preparing: false,
             times: Arc::default(),
             played: Arc::default(),
+            stop: Arc::default(),
             shown: Default::default(),
             cancelled: false,
         });
@@ -594,8 +622,9 @@ impl Studio {
         let Some(run) = &mut self.document_run else {
             return;
         };
-        // Inference is synchronous on the worker; a stop prevents playback
-        // and later jobs, without racing a second job against the first.
+        // Inference is synchronous on the worker: live reading gives up before
+        // its next sentence, and no second job races the first.
+        run.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if run.preparing {
             run.cancelled = true;
         } else {
@@ -624,6 +653,7 @@ impl Studio {
         run.played = Arc::default();
         run.shown.set(None);
         let times = run.times.clone();
+        let stop = run.stop.clone();
         let mut request = run.request.clone();
         request.text = text;
         let token = run.token.clone();
@@ -648,6 +678,7 @@ impl Studio {
                 live = Some(studio::Live {
                     audio: sender,
                     times,
+                    stop,
                 });
             }
         }
