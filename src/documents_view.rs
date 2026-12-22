@@ -16,6 +16,12 @@ pub(super) struct ReadingRun {
     pending: VecDeque<(usize, String)>,
     request: Request,
     pub(super) preparing: bool,
+    /// Sentence of the page where this section's audio starts.
+    first: usize,
+    /// Sentence to start this run's first section at.
+    skip: usize,
+    /// Sentence to restart at once the worker gives up this section.
+    jump: Option<usize>,
     /// Sentence times of the section being read.
     times: studio::SentenceTimes,
     /// Samples heard so far from the live player.
@@ -154,19 +160,36 @@ impl Studio {
             .border_color(border)
             .rounded_lg()
             .p_3();
-        if let Some((current, elapsed, length)) = spoken {
-            // One row per sentence while reading, so it can be followed.
-            for (index, range) in documents::sentences(text).into_iter().enumerate() {
+        if text.is_empty() {
+            preview = preview.child(div().text_color(muted).child(self.tr(
+                "Không có văn bản để đọc.",
+                "No text was extracted from this page.",
+            )));
+        } else {
+            // One row per sentence, so each can be followed and clicked.
+            // shortcut: at most 1,000 rows are built; virtualize for longer pages.
+            let sentences = documents::sentences(text);
+            let shortened = sentences.len() > 1_000;
+            let mut end = 0;
+            for (index, range) in sentences.into_iter().take(1_000).enumerate() {
+                let paragraph = index > 0 && text[end..range.start].matches('\n').count() > 1;
+                end = range.end;
+                let current = spoken.filter(|&(at, ..)| at == index);
                 preview = preview.child(
                     div()
+                        .id(("sentence", index))
                         .px_1()
                         .rounded_md()
-                        .when(index == current, |row| row.bg(cx.theme().accent))
+                        .cursor_pointer()
+                        .when(paragraph, |row| row.mt(px(10.)))
+                        .hover(|row| row.bg(cx.theme().muted))
+                        .when(current.is_some(), |row| row.bg(cx.theme().accent))
                         .child({
                             let sentence = &text[range];
-                            let word = (index == current)
-                                .then(|| documents::spoken_word(sentence, elapsed, length))
-                                .flatten()
+                            let word = current
+                                .and_then(|(_, elapsed, length)| {
+                                    documents::spoken_word(sentence, elapsed, length)
+                                })
                                 .map(|word| {
                                     let style = HighlightStyle {
                                         color: Some(cx.theme().primary_foreground),
@@ -176,31 +199,21 @@ impl Studio {
                                     (word, style)
                                 });
                             StyledText::new(sentence.to_owned()).with_highlights(word)
-                        }),
+                        })
+                        .on_click(
+                            cx.listener(move |state, _, _, cx| state.jump_to_sentence(index, cx)),
+                        ),
                 );
             }
-            if self
-                .document_run
-                .as_ref()
-                .is_some_and(|run| run.shown.replace(Some(current)) != Some(current))
+            if let Some((current, ..)) = spoken
+                && self
+                    .document_run
+                    .as_ref()
+                    .is_some_and(|run| run.shown.replace(Some(current)) != Some(current))
             {
                 self.document_scroll.scroll_to_item(current);
             }
-        } else if text.is_empty() {
-            preview = preview.child(div().text_color(muted).child(self.tr(
-                "Không có văn bản để đọc.",
-                "No text was extracted from this page.",
-            )));
-        } else {
-            let excerpt: String = text.chars().take(10_000).collect();
-            for line in excerpt.lines() {
-                preview = preview.child(if line.is_empty() {
-                    div().h(px(10.))
-                } else {
-                    div().child(line.to_owned())
-                });
-            }
-            if excerpt.len() < text.len() {
+            if shortened {
                 preview = preview.child(
                     div()
                         .text_color(muted)
@@ -572,10 +585,45 @@ impl Studio {
         let times = run.times.lock().ok()?;
         let index = times.iter().rposition(|&(start, _)| start <= at)?;
         let (start, end) = times[index];
-        Some((index, at - start, (end > start).then(|| end - start)))
+        let length = (end > start).then(|| end - start);
+        Some((run.first + index, at - start, length))
+    }
+
+    /// Play the shown page from the clicked sentence.
+    fn jump_to_sentence(&mut self, sentence: usize, cx: &mut Context<Self>) {
+        if let Some(run) = &mut self.document_run {
+            // Already generated and saved: move within the audio.
+            let target = sentence
+                .checked_sub(run.first)
+                .filter(|_| !run.preparing)
+                .and_then(|index| run.times.lock().ok()?.get(index).map(|&(start, _)| start));
+            let duration = self.selected.as_ref().map(|take| take.duration);
+            if let (Some(start), Some(duration)) = (target, duration) {
+                run.drained = None;
+                let seconds = start as f64 / f64::from(live_audio::RATE);
+                self.seek_audio((seconds / duration.max(0.001)) as f32, cx);
+                if let Some(playback) = &self.playback {
+                    playback.sink.play();
+                }
+                cx.notify();
+                return;
+            }
+            if run.preparing {
+                // The worker finishes its sentence first; restart after that.
+                run.jump = Some(sentence);
+                self.stop_document(cx);
+                return;
+            }
+            self.stop_document(cx);
+        }
+        self.start_reading_from(false, sentence, cx);
     }
 
     fn start_reading(&mut self, to_end: bool, cx: &mut Context<Self>) {
+        self.start_reading_from(to_end, 0, cx);
+    }
+
+    fn start_reading_from(&mut self, to_end: bool, skip: usize, cx: &mut Context<Self>) {
         if self.busy
             || self.document_loading
             || self.document_editing
@@ -622,6 +670,9 @@ impl Studio {
                 text: String::new(),
             },
             preparing: false,
+            first: 0,
+            skip,
+            jump: None,
             times: Arc::default(),
             played: Arc::default(),
             delay: Duration::ZERO,
@@ -695,6 +746,7 @@ impl Studio {
             self.finish_document_run(cx);
             return;
         };
+        run.first = std::mem::take(&mut run.skip);
         run.times = Arc::default();
         run.played = Arc::default();
         run.drained = None;
@@ -702,7 +754,10 @@ impl Studio {
         let times = run.times.clone();
         let stop = run.stop.clone();
         let mut request = run.request.clone();
-        request.text = text;
+        request.text = match documents::sentences(&text).get(run.first) {
+            Some(range) => text[range.start..].to_owned(),
+            None => text,
+        };
         let token = run.token.clone();
         run.preparing = true;
         self.playback = None;
@@ -764,7 +819,11 @@ impl Studio {
                     {
                         state.takes.insert(0, result.take);
                     }
+                    let jump = run.jump.take();
                     state.finish_document_run(cx);
+                    if let Some(sentence) = jump {
+                        state.start_reading_from(false, sentence, cx);
+                    }
                     return;
                 }
                 run.preparing = false;
