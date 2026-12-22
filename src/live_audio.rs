@@ -83,6 +83,36 @@ impl rodio::Source for LiveAudio {
     }
 }
 
+/// How long this app's audio waits in the PulseAudio server before it is heard.
+/// Over a second under WSL; `None` where there is no `pactl` to ask.
+pub fn output_delay() -> Option<Duration> {
+    let output = std::process::Command::new("pactl")
+        .args(["list", "sink-inputs"])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    stream_delay(&String::from_utf8_lossy(&output.stdout), std::process::id())
+}
+
+fn stream_delay(listing: &str, pid: u32) -> Option<Duration> {
+    let owner = format!("application.process.id = \"{pid}\"");
+    let stream = listing
+        .split("Sink Input #")
+        .find(|stream| stream.contains(&owner))?;
+    let micros = stream
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("Buffer Latency: ")
+                .or_else(|| line.strip_prefix("Sink Latency: "))?
+                .strip_suffix(" usec")?
+                .parse::<u64>()
+                .ok()
+        })
+        .sum();
+    Some(Duration::from_micros(micros))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +135,15 @@ mod tests {
         assert!(take(&mut audio, REFILL).iter().all(|&s| s == 0.5));
         drop(sender);
         assert_eq!(audio.next(), None);
+    }
+
+    #[test]
+    fn adds_the_latencies_of_this_process_only() {
+        let listing = "Sink Input #1\n\tBuffer Latency: 5 usec\n\tapplication.process.id = \"7\"\n\
+                       Sink Input #2\n\tBuffer Latency: 100 usec\n\tSink Latency: 900 usec\n\
+                       \t\tapplication.process.id = \"42\"\n";
+        assert_eq!(stream_delay(listing, 42), Some(Duration::from_micros(1000)));
+        assert_eq!(stream_delay(listing, 9), None);
     }
 
     #[test]
