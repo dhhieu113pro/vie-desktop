@@ -51,10 +51,13 @@ struct ReplayEntry {
     wav_bytes: u64,
 }
 
-/// Where live audio goes, and where each sentence starts in it (in samples).
+/// Start and end of each sentence in samples; the end is 0 until generated.
+pub type SentenceTimes = std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
+
+/// Where live audio goes, and when each sentence is in it.
 pub struct Live {
     pub audio: mpsc::Sender<Vec<f32>>,
-    pub starts: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    pub times: SentenceTimes,
 }
 
 pub struct ReaderTake {
@@ -430,9 +433,9 @@ fn speak_sentences(
         }
         let start = pcm.len();
         if let Some(live) = live
-            && let Ok(mut starts) = live.starts.lock()
+            && let Ok(mut times) = live.times.lock()
         {
-            starts.push(start as u64);
+            times.push((start as u64, 0));
         }
         let mut sentence = request.clone();
         sentence.text = dict.apply(original).trim().to_owned();
@@ -453,6 +456,12 @@ fn speak_sentences(
             {
                 pcm.push(f32::from(sample?) / f32::from(i16::MAX));
             }
+        }
+        if let Some(live) = live
+            && let Ok(mut times) = live.times.lock()
+            && let Some(last) = times.last_mut()
+        {
+            last.1 = pcm.len() as u64;
         }
         let ms = |samples: usize| samples as u64 * 1000 / u64::from(rate.max(1));
         cues.push(crate::subtitles::Cue {
@@ -1022,7 +1031,7 @@ mod reader_replay_tests {
         let (audio, _sent) = mpsc::channel();
         let live = Live {
             audio,
-            starts: Default::default(),
+            times: Default::default(),
         };
         let read = read_section(
             &store,
@@ -1036,7 +1045,7 @@ mod reader_replay_tests {
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[1].text, "Câu hai.");
         assert_eq!(cues[1].start_ms, SENTENCE_GAP_MS as u64);
-        assert_eq!(live.starts.lock().unwrap().len(), 2);
+        assert_eq!(live.times.lock().unwrap().len(), 2);
         Ok(())
     }
 
