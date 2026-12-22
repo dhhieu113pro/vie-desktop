@@ -2,7 +2,11 @@
 
 use std::{
     collections::VecDeque,
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
     time::Duration,
 };
 
@@ -19,6 +23,8 @@ pub struct LiveAudio {
     target: usize,
     ready: bool,
     finished: bool,
+    /// Generated samples handed to the device, not counting waiting silence.
+    pub played: Arc<AtomicU64>,
 }
 
 /// Send generated chunks to the sender; dropping it ends the audio.
@@ -30,6 +36,7 @@ pub fn channel() -> (Sender<Vec<f32>>, LiveAudio) {
         target: START,
         ready: false,
         finished: false,
+        played: Arc::default(),
     };
     (sender, audio)
 }
@@ -51,6 +58,7 @@ impl Iterator for LiveAudio {
         }
         if self.ready {
             if let Some(sample) = self.queue.pop_front() {
+                self.played.fetch_add(1, Ordering::Relaxed);
                 return Some(sample);
             }
             self.ready = false;

@@ -7,6 +7,12 @@ pub(super) struct ReadingRun {
     pending: VecDeque<(usize, String)>,
     request: Request,
     pub(super) preparing: bool,
+    /// Sentence starts of the section being read, in samples.
+    starts: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// Samples heard so far from the live player.
+    played: Arc<std::sync::atomic::AtomicU64>,
+    /// The sentence last scrolled into view.
+    shown: std::cell::Cell<Option<usize>>,
     cancelled: bool,
 }
 
@@ -121,8 +127,40 @@ impl Studio {
             )));
         }
         view = view.child(self.inline_voice(Page::Documents, cx));
-        let mut preview = v_flex().gap_1().text_sm();
-        if text.is_empty() {
+        let spoken = self.spoken_sentence();
+        let mut preview = v_flex()
+            .id("document-preview")
+            .gap_1()
+            .text_sm()
+            .h(px(230.))
+            .overflow_y_scroll()
+            .track_scroll(&self.document_scroll)
+            .border_1()
+            .border_color(border)
+            .rounded_lg()
+            .p_3();
+        if let Some(current) = spoken {
+            // One row per sentence while reading, so it can be followed.
+            for (index, range) in documents::sentences(text).into_iter().enumerate() {
+                preview = preview.child(
+                    div()
+                        .px_1()
+                        .rounded_md()
+                        .when(index == current, |row| {
+                            row.bg(cx.theme().primary)
+                                .text_color(cx.theme().primary_foreground)
+                        })
+                        .child(text[range].to_owned()),
+                );
+            }
+            if self
+                .document_run
+                .as_ref()
+                .is_some_and(|run| run.shown.replace(spoken) != spoken)
+            {
+                self.document_scroll.scroll_to_item(current);
+            }
+        } else if text.is_empty() {
             preview = preview.child(div().text_color(muted).child(self.tr(
                 "Không có văn bản để đọc.",
                 "No text was extracted from this page.",
@@ -149,16 +187,7 @@ impl Studio {
                 .h(px(230.))
                 .into_any_element()
         } else {
-            div()
-                .id("document-preview")
-                .h(px(230.))
-                .overflow_y_scroll()
-                .border_1()
-                .border_color(border)
-                .rounded_lg()
-                .p_3()
-                .child(preview)
-                .into_any_element()
+            preview.into_any_element()
         };
         let play_remaining = can_navigate
             && !self.busy
@@ -478,6 +507,22 @@ impl Studio {
         .detach();
     }
 
+    /// The sentence of the shown page that is being heard.
+    fn spoken_sentence(&self) -> Option<usize> {
+        let run = self.document_run.as_ref()?;
+        let playback = self.playback.as_ref()?;
+        let at = if playback.live {
+            run.played.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            (playback.sink.get_pos().as_secs_f64() * f64::from(live_audio::RATE)) as u64
+        };
+        run.starts
+            .lock()
+            .ok()?
+            .iter()
+            .rposition(|&start| start <= at)
+    }
+
     fn start_reading(&mut self, to_end: bool, cx: &mut Context<Self>) {
         if self.busy
             || self.document_loading
@@ -525,6 +570,9 @@ impl Studio {
                 text: String::new(),
             },
             preparing: false,
+            starts: Arc::default(),
+            played: Arc::default(),
+            shown: Default::default(),
             cancelled: false,
         });
         self.next_reading_section(cx);
@@ -560,6 +608,10 @@ impl Studio {
             self.finish_document_run(cx);
             return;
         };
+        run.starts = Arc::default();
+        run.played = Arc::default();
+        run.shown.set(None);
+        let starts = run.starts.clone();
         let mut request = run.request.clone();
         request.text = text;
         let token = run.token.clone();
@@ -572,12 +624,19 @@ impl Studio {
         let mut live = None;
         if request.engine == Engine::Turbo {
             let (sender, audio) = live_audio::channel();
+            let played = audio.played.clone();
             if let Ok(mut playback) = Playback::with_source(audio, false) {
                 playback.live = true;
                 playback.sink.set_volume(self.transport.gain());
                 self.playback = Some(playback);
                 self.selected = None;
-                live = Some(sender);
+                if let Some(run) = &mut self.document_run {
+                    run.played = played;
+                }
+                live = Some(studio::Live {
+                    audio: sender,
+                    starts,
+                });
             }
         }
         if live.is_some() {
@@ -631,6 +690,22 @@ impl Studio {
                             state.watch_reading_section(token, cx);
                             cx.notify();
                             return;
+                        }
+                        // A saved take brings its sentence times with it.
+                        let starts = state
+                            .store
+                            .as_ref()
+                            .zip(state.selected.as_ref())
+                            .filter(|(_, take)| take.has_subtitles)
+                            .and_then(|(store, take)| {
+                                std::fs::read_to_string(store.subtitle_file(take)).ok()
+                            })
+                            .and_then(|srt| subtitles::parse(&srt).ok());
+                        if let (Some(cues), Some(run)) = (starts, &mut state.document_run) {
+                            let samples = u64::from(live_audio::RATE) / 1000;
+                            run.starts = Arc::new(std::sync::Mutex::new(
+                                cues.iter().map(|cue| cue.start_ms * samples).collect(),
+                            ));
                         }
                         match audio.context("No take store").and_then(Playback::open) {
                             Ok(playback) => {

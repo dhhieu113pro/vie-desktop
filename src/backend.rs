@@ -784,18 +784,13 @@ impl Backend {
                     .join("moss_onnx/moss_audio_tokenizer_decode_step.onnx")
                     .exists()
         });
-        let mut parts = 0;
         let (pcm, sample_rate) = match self.loaded.as_mut() {
             Some(LoadedEngine::Turbo(engine)) => {
                 let rate = vieneu::engine::EngineKind::Turbo.sample_rate();
-                let pcm = with_pauses(text, rate, |part| {
+                let pcm = with_pauses(text, rate, live, |part| {
                     if let Some(live) = live {
                         // A closed receiver means playback stopped; keep
                         // generating so the take is still saved.
-                        if parts > 0 {
-                            let _ = live.send(vec![0.0; rate as usize]);
-                        }
-                        parts += 1;
                         let mut pcm = Vec::new();
                         engine
                             .stream(part, voice, &models_root, |chunk| {
@@ -838,6 +833,7 @@ impl Backend {
 fn with_pauses(
     text: &str,
     rate: u32,
+    live: Option<&std::sync::mpsc::Sender<Vec<f32>>>,
     mut synthesize: impl FnMut(&str) -> Result<Vec<f32>>,
 ) -> Result<Vec<f32>> {
     let mut audio = Vec::new();
@@ -847,6 +843,9 @@ fn with_pauses(
     for (i, part) in text.split("[nghỉ 1s]").enumerate() {
         if i > 0 {
             audio.resize(audio.len() + rate as usize, 0.);
+            if let Some(live) = live {
+                let _ = live.send(vec![0.0; rate as usize]);
+            }
         }
         if !part.trim().is_empty() {
             audio.extend(synthesize(part.trim())?);
@@ -857,7 +856,7 @@ fn with_pauses(
 
 #[test]
 fn explicit_pause_is_silence_not_spoken() {
-    let audio = with_pauses("A [nghỉ 1s] B", 3, |s| {
+    let audio = with_pauses("A [nghỉ 1s] B", 3, None, |s| {
         Ok(vec![if s == "A" { 1. } else { 2. }])
     })
     .unwrap();
