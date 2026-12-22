@@ -166,14 +166,17 @@ impl Studio {
             && self.store.is_some()
             && document.queued_sections(page, true).next().is_some();
         let playing = self.playback.as_ref().is_some_and(|p| !p.sink.is_paused());
+        // While generating there is no take yet, so only elapsed time is known.
         let position = self.playback.as_ref().and_then(|p| {
-            self.selected.as_ref().map(|take| {
-                format!(
+            let at = p.sink.get_pos().as_secs_f64();
+            match &self.selected {
+                Some(take) => Some(format!(
                     "{:.1} / {:.1} s",
-                    p.sink.get_pos().as_secs_f64().min(take.duration),
+                    at.min(take.duration),
                     take.duration
-                )
-            })
+                )),
+                None => p.live.then(|| format!("{at:.1} s")),
+            }
         });
         let content = v_flex()
             .gap_3()
@@ -564,11 +567,27 @@ impl Studio {
         self.playback = None;
         self.document_page = index;
         self.message = None;
+        // Turbo can be heard while it is generated. Without an audio device,
+        // generate as before and report the error when opening the take.
+        let mut live = None;
+        if request.engine == Engine::Turbo {
+            let (sender, audio) = live_audio::channel();
+            if let Ok(mut playback) = Playback::with_source(audio, false) {
+                playback.live = true;
+                playback.sink.set_volume(self.transport.gain());
+                self.playback = Some(playback);
+                self.selected = None;
+                live = Some(sender);
+            }
+        }
+        if live.is_some() {
+            self.watch_playback(cx);
+        }
         let receiver = match self
             .worker
             .as_ref()
             .ok_or_else(|| anyhow!("No synthesis worker"))
-            .and_then(|worker| worker.read_section(request))
+            .and_then(|worker| worker.read_section(request, live))
         {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -606,6 +625,12 @@ impl Studio {
                         state.selected = Some(result.take.clone());
                         if result.fresh {
                             state.takes.insert(0, result.take);
+                        }
+                        if result.streamed && state.playback.is_some() {
+                            // Already playing; move on when it finishes.
+                            state.watch_reading_section(token, cx);
+                            cx.notify();
+                            return;
                         }
                         match audio.context("No take store").and_then(Playback::open) {
                             Ok(playback) => {

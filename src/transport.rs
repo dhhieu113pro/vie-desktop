@@ -210,10 +210,19 @@ impl Studio {
             return;
         };
         let target = Duration::from_secs_f64(take.duration.max(0.) * fraction as f64);
-        if self.playback.as_ref().is_none_or(|p| p.sink.empty()) {
+        // Live audio cannot seek, so switch to the saved file first.
+        if self
+            .playback
+            .as_ref()
+            .is_none_or(|p| p.live || p.sink.empty())
+        {
+            let paused = self.playback.as_ref().is_none_or(|p| p.sink.is_paused());
             match Playback::with_source_from_file(store.wav(take), true) {
                 Ok(p) => {
                     p.sink.set_volume(self.transport.gain());
+                    if !paused {
+                        p.sink.play();
+                    }
                     self.playback = Some(p);
                     self.watch_playback(cx);
                 }

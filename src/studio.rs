@@ -54,6 +54,8 @@ struct ReplayEntry {
 pub struct ReaderTake {
     pub take: Take,
     pub fresh: bool,
+    /// The audio was already sent to the live player.
+    pub streamed: bool,
 }
 
 fn section_key(
@@ -344,7 +346,11 @@ enum WorkerMessage {
     ComputeDevice(bool, oneshot::Sender<Result<()>>),
     SlideVideo(Box<SlideVideoJob>),
     Generate(Job),
-    ReadSection(Request, oneshot::Sender<Result<ReaderTake>>),
+    ReadSection(
+        Request,
+        Option<mpsc::Sender<Vec<f32>>>,
+        oneshot::Sender<Result<ReaderTake>>,
+    ),
     Audition(AuditionJob),
     Enroll {
         path: PathBuf,
@@ -404,6 +410,7 @@ fn read_section(
     fixture: Option<Synthesizer>,
     backend: &mut Option<Backend>,
     index: &mut Option<HashMap<String, Take>>,
+    live: Option<&mpsc::Sender<Vec<f32>>>,
 ) -> Result<ReaderTake> {
     let dict = dictionary::Dictionary::load(store.root())?;
     if fixture.is_none() && backend.is_none() {
@@ -429,10 +436,17 @@ fn read_section(
         return Ok(ReaderTake {
             take: take.clone(),
             fresh: false,
+            streamed: false,
         });
     }
 
-    let artifact = synthesize(backend, fixture, effective)?;
+    // Streaming is CPU only: the CUDA retry would play the start twice.
+    let (artifact, streamed) = match backend.as_mut() {
+        Some(engine) if live.is_some() && fixture.is_none() && !crate::backend::using_cuda() => {
+            engine.synthesize_live(effective, live)?
+        }
+        _ => (synthesize(backend, fixture, effective)?, false),
+    };
     // If assets were changed during generation, do not index that result.
     let key = key.filter(|_| revisions == resolve(backend));
     let take = store.save_with_replay(
@@ -449,7 +463,11 @@ fn read_section(
             .get_or_insert_with(|| store.replay_index())
             .insert(key, take.clone());
     }
-    Ok(ReaderTake { take, fresh: true })
+    Ok(ReaderTake {
+        take,
+        fresh: true,
+        streamed,
+    })
 }
 
 #[derive(Clone)]
@@ -486,7 +504,7 @@ impl StudioWorker {
                             let _ = response.send(outcome);
                             continue;
                         }
-                        WorkerMessage::ReadSection(request, response) => {
+                        WorkerMessage::ReadSection(request, live, response) => {
                             let result = TakeStore::open().and_then(|store| {
                                 read_section(
                                     &store,
@@ -494,6 +512,7 @@ impl StudioWorker {
                                     fixture,
                                     &mut backend,
                                     &mut replay_index,
+                                    live.as_ref(),
                                 )
                             });
                             let _ = response.send(result);
@@ -663,10 +682,14 @@ impl StudioWorker {
         Ok(receiver)
     }
 
-    pub fn read_section(&self, request: Request) -> Result<oneshot::Receiver<Result<ReaderTake>>> {
+    pub fn read_section(
+        &self,
+        request: Request,
+        live: Option<mpsc::Sender<Vec<f32>>>,
+    ) -> Result<oneshot::Receiver<Result<ReaderTake>>> {
         let (result, receiver) = oneshot::channel();
         self.0
-            .send(WorkerMessage::ReadSection(request, result))
+            .send(WorkerMessage::ReadSection(request, live, result))
             .map_err(|_| anyhow!("The synthesis worker stopped"))?;
         Ok(receiver)
     }
@@ -939,7 +962,7 @@ mod reader_replay_tests {
             ..base.clone()
         };
         let mut read = |request, index: &mut Option<HashMap<String, Take>>| {
-            read_section(&store, request, Some(fixture), &mut backend, index)
+            read_section(&store, request, Some(fixture), &mut backend, index, None)
         };
         let mut index = None;
         let a = read(first.clone(), &mut index)?;
