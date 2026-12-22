@@ -366,8 +366,48 @@ pub fn sentences(text: &str) -> Vec<std::ops::Range<usize>> {
     result
 }
 
+/// The word of a sentence being spoken, `elapsed` samples into it. `length`
+/// is the sentence's audio, or `None` while it is still being generated.
+// shortcut: the model gives no word times, so words share the audio evenly
+// (Vietnamese words are mostly one syllable); align the audio if it drifts.
+pub fn spoken_word(
+    sentence: &str,
+    elapsed: u64,
+    length: Option<u64>,
+) -> Option<std::ops::Range<usize>> {
+    /// Samples per word at 48 kHz, for a sentence of unknown length.
+    const PACE: u64 = 11_500;
+    // A word before punctuation gets a second share, for the pause.
+    let share = |word: &str| 1 + u64::from(word.ends_with([',', ';', ':', ']']));
+    let total: u64 = sentence.split_whitespace().map(share).sum();
+    let length = length.unwrap_or(total * PACE).max(1);
+    let mut heard = 0;
+    let mut last = None;
+    for word in sentence.split_whitespace() {
+        let from = word.as_ptr() as usize - sentence.as_ptr() as usize;
+        last = Some(from..from + word.len());
+        heard += share(word);
+        if elapsed < length * heard / total {
+            break;
+        }
+    }
+    last
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn walks_the_words_and_waits_on_the_last_one() {
+        let text = "Vâng, tôi đây.";
+        let word = |at, length| &text[super::spoken_word(text, at, length).unwrap()];
+        assert_eq!(word(0, Some(400)), "Vâng,");
+        assert_eq!(word(199, Some(400)), "Vâng,");
+        assert_eq!(word(200, Some(400)), "tôi");
+        assert_eq!(word(999, Some(400)), "đây.");
+        assert_eq!(word(23_000, None), "tôi");
+        assert!(super::spoken_word("  ", 0, None).is_none());
+    }
+
     #[test]
     fn splits_sentences_and_lines_but_not_numbers_or_lowercase_follows() {
         let text = "Giá 3.5 đô. \"Thật sao?\" Vâng, v.v. và hơn thế…\n\n  Dòng mới";

@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::Context as _;
+use gpui_kit::{HighlightStyle, StyledText};
 use std::{collections::VecDeque, time::Duration};
 
 pub(super) struct ReadingRun {
@@ -7,8 +8,8 @@ pub(super) struct ReadingRun {
     pending: VecDeque<(usize, String)>,
     request: Request,
     pub(super) preparing: bool,
-    /// Sentence starts of the section being read, in samples.
-    starts: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// Sentence times of the section being read.
+    times: studio::SentenceTimes,
     /// Samples heard so far from the live player.
     played: Arc<std::sync::atomic::AtomicU64>,
     /// The sentence last scrolled into view.
@@ -139,24 +140,35 @@ impl Studio {
             .border_color(border)
             .rounded_lg()
             .p_3();
-        if let Some(current) = spoken {
+        if let Some((current, elapsed, length)) = spoken {
             // One row per sentence while reading, so it can be followed.
             for (index, range) in documents::sentences(text).into_iter().enumerate() {
                 preview = preview.child(
                     div()
                         .px_1()
                         .rounded_md()
-                        .when(index == current, |row| {
-                            row.bg(cx.theme().primary)
-                                .text_color(cx.theme().primary_foreground)
-                        })
-                        .child(text[range].to_owned()),
+                        .when(index == current, |row| row.bg(cx.theme().accent))
+                        .child({
+                            let sentence = &text[range];
+                            let word = (index == current)
+                                .then(|| documents::spoken_word(sentence, elapsed, length))
+                                .flatten()
+                                .map(|word| {
+                                    let style = HighlightStyle {
+                                        color: Some(cx.theme().primary_foreground),
+                                        background_color: Some(cx.theme().primary),
+                                        ..Default::default()
+                                    };
+                                    (word, style)
+                                });
+                            StyledText::new(sentence.to_owned()).with_highlights(word)
+                        }),
                 );
             }
             if self
                 .document_run
                 .as_ref()
-                .is_some_and(|run| run.shown.replace(spoken) != spoken)
+                .is_some_and(|run| run.shown.replace(Some(current)) != Some(current))
             {
                 self.document_scroll.scroll_to_item(current);
             }
@@ -507,8 +519,9 @@ impl Studio {
         .detach();
     }
 
-    /// The sentence of the shown page that is being heard.
-    fn spoken_sentence(&self) -> Option<usize> {
+    /// The sentence of the shown page being heard, how far into it, and its
+    /// length once known. Positions are in samples.
+    fn spoken_sentence(&self) -> Option<(usize, u64, Option<u64>)> {
         let run = self.document_run.as_ref()?;
         let playback = self.playback.as_ref()?;
         let at = if playback.live {
@@ -516,11 +529,10 @@ impl Studio {
         } else {
             (playback.sink.get_pos().as_secs_f64() * f64::from(live_audio::RATE)) as u64
         };
-        run.starts
-            .lock()
-            .ok()?
-            .iter()
-            .rposition(|&start| start <= at)
+        let times = run.times.lock().ok()?;
+        let index = times.iter().rposition(|&(start, _)| start <= at)?;
+        let (start, end) = times[index];
+        Some((index, at - start, (end > start).then(|| end - start)))
     }
 
     fn start_reading(&mut self, to_end: bool, cx: &mut Context<Self>) {
@@ -570,7 +582,7 @@ impl Studio {
                 text: String::new(),
             },
             preparing: false,
-            starts: Arc::default(),
+            times: Arc::default(),
             played: Arc::default(),
             shown: Default::default(),
             cancelled: false,
@@ -608,10 +620,10 @@ impl Studio {
             self.finish_document_run(cx);
             return;
         };
-        run.starts = Arc::default();
+        run.times = Arc::default();
         run.played = Arc::default();
         run.shown.set(None);
-        let starts = run.starts.clone();
+        let times = run.times.clone();
         let mut request = run.request.clone();
         request.text = text;
         let token = run.token.clone();
@@ -635,7 +647,7 @@ impl Studio {
                 }
                 live = Some(studio::Live {
                     audio: sender,
-                    starts,
+                    times,
                 });
             }
         }
@@ -692,7 +704,7 @@ impl Studio {
                             return;
                         }
                         // A saved take brings its sentence times with it.
-                        let starts = state
+                        let cues = state
                             .store
                             .as_ref()
                             .zip(state.selected.as_ref())
@@ -701,10 +713,12 @@ impl Studio {
                                 std::fs::read_to_string(store.subtitle_file(take)).ok()
                             })
                             .and_then(|srt| subtitles::parse(&srt).ok());
-                        if let (Some(cues), Some(run)) = (starts, &mut state.document_run) {
+                        if let (Some(cues), Some(run)) = (cues, &mut state.document_run) {
                             let samples = u64::from(live_audio::RATE) / 1000;
-                            run.starts = Arc::new(std::sync::Mutex::new(
-                                cues.iter().map(|cue| cue.start_ms * samples).collect(),
+                            run.times = Arc::new(std::sync::Mutex::new(
+                                cues.iter()
+                                    .map(|cue| (cue.start_ms * samples, cue.end_ms * samples))
+                                    .collect(),
                             ));
                         }
                         match audio.context("No take store").and_then(Playback::open) {
@@ -734,7 +748,7 @@ impl Studio {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(200))
+                    .timer(Duration::from_millis(80))
                     .await;
                 let continue_waiting = this.update(cx, |state, cx| {
                     if !state
