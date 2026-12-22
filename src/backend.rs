@@ -576,6 +576,9 @@ pub struct Artifact {
     pub sample_rate: u32,
 }
 
+// On an i7-12700H under WSL, 8 or more threads were too slow to read aloud live.
+const TURBO_THREADS: usize = 4;
+
 enum LoadedEngine {
     Turbo(Box<vieneu::engine::Engine>),
     Kokoro(Box<kokoro::KokoroEngine>),
@@ -715,6 +718,16 @@ impl Backend {
     }
 
     pub fn synthesize(&mut self, request: Request) -> Result<Artifact> {
+        Ok(self.synthesize_live(request, None)?.0)
+    }
+
+    /// Like `synthesize`, also sending audio to `live` as it is generated. The
+    /// flag is false when this request cannot stream, and nothing was sent.
+    pub fn synthesize_live(
+        &mut self,
+        request: Request,
+        live: Option<&std::sync::mpsc::Sender<Vec<f32>>>,
+    ) -> Result<(Artifact, bool)> {
         request.validate()?;
         let (source, models_root) = self.roots.resolve(request.engine);
         if source == crate::models::Source::Missing {
@@ -735,8 +748,11 @@ impl Backend {
                 "Initialize ONNX Runtime (set ORT_DYLIB_PATH to a compatible shared library before launching Vie)",
             )?;
             let loaded = match request.engine {
-                Engine::Turbo => vieneu::engine::Engine::load_with_ort(&models_root, ort)
-                    .map(|engine| LoadedEngine::Turbo(Box::new(engine))),
+                Engine::Turbo => vieneu::engine::Engine::load_with_ort(
+                    &models_root,
+                    ort.with_cpu_threads(TURBO_THREADS),
+                )
+                .map(|engine| LoadedEngine::Turbo(Box::new(engine))),
                 Engine::Kokoro => kokoro::KokoroEngine::load(&models_root.join("kokoro"), &ort)
                     .map(|engine| LoadedEngine::Kokoro(Box::new(engine))),
                 Engine::Supertonic => {
@@ -760,10 +776,36 @@ impl Backend {
         let language = request.language.as_deref().filter(|code| *code != "auto");
         let text = request.text.trim();
         let voice = request.voice.as_str();
+        // Streaming needs a preset Turbo voice and the streaming decoder.
+        let live = live.filter(|_| {
+            request.engine == Engine::Turbo
+                && !crate::custom_voices::is_id(voice)
+                && models_root
+                    .join("moss_onnx/moss_audio_tokenizer_decode_step.onnx")
+                    .exists()
+        });
+        let mut parts = 0;
         let (pcm, sample_rate) = match self.loaded.as_mut() {
             Some(LoadedEngine::Turbo(engine)) => {
                 let rate = vieneu::engine::EngineKind::Turbo.sample_rate();
                 let pcm = with_pauses(text, rate, |part| {
+                    if let Some(live) = live {
+                        // A closed receiver means playback stopped; keep
+                        // generating so the take is still saved.
+                        if parts > 0 {
+                            let _ = live.send(vec![0.0; rate as usize]);
+                        }
+                        parts += 1;
+                        let mut pcm = Vec::new();
+                        engine
+                            .stream(part, voice, &models_root, |chunk| {
+                                pcm.extend_from_slice(chunk);
+                                let _ = live.send(chunk.to_vec());
+                                Ok(())
+                            })
+                            .map_err(anyhow::Error::msg)?;
+                        return Ok(pcm);
+                    }
                     let (pcm, _) = if crate::custom_voices::is_id(voice) {
                         let pack = crate::custom_voices::load(&self.data_root, voice)?;
                         engine.synthesize_pack(part, pack)
@@ -789,7 +831,7 @@ impl Backend {
             ),
             None => return Err(anyhow!("No synthesis engine loaded.")),
         };
-        encode_wav(&pcm, sample_rate)
+        Ok((encode_wav(&pcm, sample_rate)?, live.is_some()))
     }
 }
 

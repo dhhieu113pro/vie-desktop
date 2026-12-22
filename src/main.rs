@@ -34,6 +34,7 @@ mod gpu_speech;
 mod history_view;
 mod lecture;
 mod lecture_view;
+mod live_audio;
 mod media;
 mod models;
 mod models_view;
@@ -107,6 +108,8 @@ struct Playback {
     sink: Sink,
     duration: f64,
     preview: Arc<[f32]>,
+    /// Fed while generating: unknown length and no seeking.
+    live: bool,
     _stream: OutputStream,
 }
 
@@ -141,6 +144,7 @@ impl Playback {
             sink,
             duration,
             preview: Arc::default(),
+            live: false,
             _stream: stream,
         })
     }
@@ -1134,7 +1138,7 @@ impl Studio {
     }
 
     fn play(&mut self, cx: &mut Context<Self>) {
-        if self.document_run.as_ref().is_some_and(|run| run.preparing) {
+        if self.playback.is_none() && self.document_run.as_ref().is_some_and(|run| run.preparing) {
             return;
         }
         if self.audition.active() {
@@ -1319,8 +1323,9 @@ impl Render for Studio {
         let generate =
             (self.page == Page::Studio && !generate_in_panel).then(|| self.generate_button(cx));
         let can_play_take = self.selected.is_some() && self.store.is_some();
-        let can_play = (can_play_take || self.audition.active())
-            && !self.document_run.as_ref().is_some_and(|run| run.preparing);
+        let live = self.playback.as_ref().is_some_and(|p| p.live);
+        let can_play = (can_play_take || live || self.audition.active())
+            && (live || !self.document_run.as_ref().is_some_and(|run| run.preparing));
         let player = self.generation_bar(cx).unwrap_or_else(|| {
             self.audio_row(play_label, playing, can_play, window, cx)
                 .into_any_element()
