@@ -51,6 +51,12 @@ struct ReplayEntry {
     wav_bytes: u64,
 }
 
+/// Where live audio goes, and where each sentence starts in it (in samples).
+pub struct Live {
+    pub audio: mpsc::Sender<Vec<f32>>,
+    pub starts: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
 pub struct ReaderTake {
     pub take: Take,
     pub fresh: bool,
@@ -346,11 +352,7 @@ enum WorkerMessage {
     ComputeDevice(bool, oneshot::Sender<Result<()>>),
     SlideVideo(Box<SlideVideoJob>),
     Generate(Job),
-    ReadSection(
-        Request,
-        Option<mpsc::Sender<Vec<f32>>>,
-        oneshot::Sender<Result<ReaderTake>>,
-    ),
+    ReadSection(Request, Option<Live>, oneshot::Sender<Result<ReaderTake>>),
     Audition(AuditionJob),
     Enroll {
         path: PathBuf,
@@ -403,6 +405,67 @@ fn synthesize(
         }
     }
 }
+/// Silence between sentences.
+const SENTENCE_GAP_MS: usize = 300;
+
+/// Synthesize a page one sentence at a time. Returns the joined audio, its
+/// captions and whether it was already sent to the live player.
+fn speak_sentences(
+    request: &Request,
+    dict: &dictionary::Dictionary,
+    fixture: Option<Synthesizer>,
+    backend: &mut Option<Backend>,
+    live: Option<&Live>,
+) -> Result<(Artifact, Option<String>, bool)> {
+    let (mut pcm, mut rate, mut streamed) = (Vec::<f32>::new(), 0, false);
+    let mut cues = Vec::new();
+    for range in crate::documents::sentences(&request.text) {
+        let original = &request.text[range];
+        if rate > 0 {
+            let gap = vec![0.0; rate as usize * SENTENCE_GAP_MS / 1000];
+            if streamed && let Some(live) = live {
+                let _ = live.audio.send(gap.clone());
+            }
+            pcm.extend(gap);
+        }
+        let start = pcm.len();
+        if let Some(live) = live
+            && let Ok(mut starts) = live.starts.lock()
+        {
+            starts.push(start as u64);
+        }
+        let mut sentence = request.clone();
+        sentence.text = dict.apply(original).trim().to_owned();
+        if sentence.text.chars().any(char::is_alphanumeric) {
+            // Streaming is CPU only: the CUDA retry would play the start twice.
+            let (artifact, sent) = match backend.as_mut() {
+                Some(engine)
+                    if live.is_some() && fixture.is_none() && !crate::backend::using_cuda() =>
+                {
+                    engine.synthesize_live(sentence, live.map(|live| &live.audio))?
+                }
+                _ => (synthesize(backend, fixture, sentence)?, false),
+            };
+            streamed |= sent;
+            rate = artifact.sample_rate;
+            for sample in
+                hound::WavReader::new(std::io::Cursor::new(artifact.wav))?.into_samples::<i16>()
+            {
+                pcm.push(f32::from(sample?) / f32::from(i16::MAX));
+            }
+        }
+        let ms = |samples: usize| samples as u64 * 1000 / u64::from(rate.max(1));
+        cues.push(crate::subtitles::Cue {
+            start_ms: ms(start),
+            // A caption needs a length, even for a line with nothing to say.
+            end_ms: ms(pcm.len()).max(ms(start) + 1),
+            text: original.to_owned(),
+        });
+    }
+    // A page with too many sentences for a caption file still plays.
+    let srt = (cues.len() <= crate::subtitles::MAX_CUES).then(|| crate::subtitles::srt(&cues));
+    Ok((crate::backend::encode_wav(&pcm, rate)?, srt, streamed))
+}
 
 fn read_section(
     store: &TakeStore,
@@ -410,7 +473,7 @@ fn read_section(
     fixture: Option<Synthesizer>,
     backend: &mut Option<Backend>,
     index: &mut Option<HashMap<String, Take>>,
-    live: Option<&mpsc::Sender<Vec<f32>>>,
+    live: Option<&Live>,
 ) -> Result<ReaderTake> {
     let dict = dictionary::Dictionary::load(store.root())?;
     if fixture.is_none() && backend.is_none() {
@@ -440,12 +503,13 @@ fn read_section(
         });
     }
 
-    // Streaming is CPU only: the CUDA retry would play the start twice.
-    let (artifact, streamed) = match backend.as_mut() {
-        Some(engine) if live.is_some() && fixture.is_none() && !crate::backend::using_cuda() => {
-            engine.synthesize_live(effective, live)?
-        }
-        _ => (synthesize(backend, fixture, effective)?, false),
+    // Preset Turbo voices go sentence by sentence, so the reader can follow.
+    let preset_turbo = request.engine == crate::backend::Engine::Turbo
+        && !crate::custom_voices::is_id(&request.voice);
+    let (artifact, srt, streamed) = if preset_turbo {
+        speak_sentences(&request, &dict, fixture, backend, live)?
+    } else {
+        (synthesize(backend, fixture, effective)?, None, false)
     };
     // If assets were changed during generation, do not index that result.
     let key = key.filter(|_| revisions == resolve(backend));
@@ -454,7 +518,7 @@ fn read_section(
         artifact,
         SourceKind::Text,
         &request.text,
-        None,
+        srt.as_deref(),
         key.clone(),
         None,
     )?;
@@ -685,7 +749,7 @@ impl StudioWorker {
     pub fn read_section(
         &self,
         request: Request,
-        live: Option<mpsc::Sender<Vec<f32>>>,
+        live: Option<Live>,
     ) -> Result<oneshot::Receiver<Result<ReaderTake>>> {
         let (result, receiver) = oneshot::channel();
         self.0
@@ -943,6 +1007,37 @@ mod reader_replay_tests {
             duration_seconds: 1.0 / 24_000.0,
             sample_rate: 24_000,
         })
+    }
+
+    #[test]
+    fn turbo_sections_save_one_caption_per_sentence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = TakeStore {
+            root: dir.path().to_owned(),
+        };
+        let request = Request {
+            text: "Câu một. Câu hai.".into(),
+            ..Engine::Turbo.smoke_request()
+        };
+        let (audio, _sent) = mpsc::channel();
+        let live = Live {
+            audio,
+            starts: Default::default(),
+        };
+        let read = read_section(
+            &store,
+            request,
+            Some(fixture),
+            &mut None,
+            &mut None,
+            Some(&live),
+        )?;
+        let cues = crate::subtitles::parse(&fs::read_to_string(store.subtitle_file(&read.take))?)?;
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[1].text, "Câu hai.");
+        assert_eq!(cues[1].start_ms, SENTENCE_GAP_MS as u64);
+        assert_eq!(live.starts.lock().unwrap().len(), 2);
+        Ok(())
     }
 
     #[test]

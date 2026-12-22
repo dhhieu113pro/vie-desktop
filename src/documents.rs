@@ -328,8 +328,64 @@ fn sections(source: &str) -> Vec<String> {
     pieces
 }
 
+/// Byte ranges of the sentences in a page, in reading order.
+// shortcut: no abbreviation list, so "Dr. Smith" reads as two sentences.
+pub fn sentences(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut ended = false;
+    let mut chars = text.char_indices().peekable();
+    let mut push = |from: usize, to: usize| {
+        let part = &text[from..to];
+        let lead = part.len() - part.trim_start().len();
+        if !part.trim().is_empty() {
+            result.push(from + lead..from + part.trim_end().len());
+        }
+    };
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, c)| c);
+        ended |= matches!(c, '.' | '!' | '?' | '…');
+        let closes = |c| matches!(c, '"' | '\'' | '”' | '’' | '»' | ')' | ']');
+        if ended && !next.is_some_and(|n| closes(n) || matches!(n, '.' | '!' | '?' | '…')) {
+            let lower_follows = text[at + c.len_utf8()..]
+                .trim_start()
+                .starts_with(char::is_lowercase);
+            if next.is_none_or(char::is_whitespace) && !lower_follows {
+                push(start, at + c.len_utf8());
+                start = at + c.len_utf8();
+            }
+            ended = false;
+        }
+        if c == '\n' {
+            push(start, at);
+            start = at + 1;
+            ended = false;
+        }
+    }
+    push(start, text.len());
+    result
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn splits_sentences_and_lines_but_not_numbers_or_lowercase_follows() {
+        let text = "Giá 3.5 đô. \"Thật sao?\" Vâng, v.v. và hơn thế…\n\n  Dòng mới";
+        let parts: Vec<_> = super::sentences(text)
+            .into_iter()
+            .map(|r| &text[r])
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                "Giá 3.5 đô.",
+                "\"Thật sao?\"",
+                "Vâng, v.v. và hơn thế…",
+                "Dòng mới"
+            ]
+        );
+    }
+
     use super::*;
     use lopdf::{
         Document, Object, Stream,
