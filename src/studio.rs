@@ -58,6 +58,8 @@ pub type SentenceTimes = std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
 pub struct Live {
     pub audio: mpsc::Sender<Vec<f32>>,
     pub times: SentenceTimes,
+    /// Set by Stop: give up before the next sentence.
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct ReaderTake {
@@ -356,6 +358,7 @@ enum WorkerMessage {
     SlideVideo(Box<SlideVideoJob>),
     Generate(Job),
     ReadSection(Request, Option<Live>, oneshot::Sender<Result<ReaderTake>>),
+    Preload(Request),
     Audition(AuditionJob),
     Enroll {
         path: PathBuf,
@@ -424,6 +427,9 @@ fn speak_sentences(
     let mut cues = Vec::new();
     for range in crate::documents::sentences(&request.text) {
         let original = &request.text[range];
+        if live.is_some_and(|live| live.stop.load(std::sync::atomic::Ordering::Relaxed)) {
+            anyhow::bail!("Reading stopped");
+        }
         if rate > 0 {
             let gap = vec![0.0; rate as usize * SENTENCE_GAP_MS / 1000];
             if streamed && let Some(live) = live {
@@ -575,6 +581,11 @@ impl StudioWorker {
                                     }
                                 });
                             let _ = response.send(outcome);
+                            continue;
+                        }
+                        WorkerMessage::Preload(request) => {
+                            // A failure shows up again, with its message, on Play.
+                            let _ = synthesize(&mut backend, fixture, request);
                             continue;
                         }
                         WorkerMessage::ReadSection(request, live, response) => {
@@ -765,6 +776,11 @@ impl StudioWorker {
             .send(WorkerMessage::ReadSection(request, live, result))
             .map_err(|_| anyhow!("The synthesis worker stopped"))?;
         Ok(receiver)
+    }
+
+    /// Load the model and warm it up, so the first Play does not wait for it.
+    pub fn preload(&self, request: Request) {
+        let _ = self.0.send(WorkerMessage::Preload(request));
     }
 
     pub fn compute_device(&self, cuda: bool) -> Result<oneshot::Receiver<Result<()>>> {
@@ -1032,6 +1048,7 @@ mod reader_replay_tests {
         let live = Live {
             audio,
             times: Default::default(),
+            stop: Default::default(),
         };
         let read = read_section(
             &store,
@@ -1046,6 +1063,21 @@ mod reader_replay_tests {
         assert_eq!(cues[1].text, "Câu hai.");
         assert_eq!(cues[1].start_ms, SENTENCE_GAP_MS as u64);
         assert_eq!(live.times.lock().unwrap().len(), 2);
+
+        live.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let request = Request {
+            text: "Câu khác.".into(),
+            ..Engine::Turbo.smoke_request()
+        };
+        let stopped = read_section(
+            &store,
+            request,
+            Some(fixture),
+            &mut None,
+            &mut None,
+            Some(&live),
+        );
+        assert!(stopped.is_err());
         Ok(())
     }
 
