@@ -3,6 +3,14 @@ use anyhow::Context as _;
 use gpui_kit::{HighlightStyle, StyledText};
 use std::{collections::VecDeque, time::Duration};
 
+impl ReadingRun {
+    /// Samples the listener has yet to hear.
+    fn unheard(&self) -> u64 {
+        let waited = self.drained.map_or(Duration::ZERO, |at| at.elapsed());
+        (self.delay.saturating_sub(waited).as_secs_f64() * f64::from(live_audio::RATE)) as u64
+    }
+}
+
 pub(super) struct ReadingRun {
     token: Arc<()>,
     pending: VecDeque<(usize, String)>,
@@ -12,6 +20,10 @@ pub(super) struct ReadingRun {
     times: studio::SentenceTimes,
     /// Samples heard so far from the live player.
     played: Arc<std::sync::atomic::AtomicU64>,
+    /// Audio handed over but not yet audible.
+    delay: Duration,
+    /// When the section's last audio was handed over.
+    drained: Option<std::time::Instant>,
     /// Tells the worker to give up on this run.
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// The sentence last scrolled into view.
@@ -221,7 +233,8 @@ impl Studio {
                 // Seconds of speech heard, not counting the wait for it.
                 None => self.document_run.as_ref().filter(|_| p.live).map(|run| {
                     let played = run.played.load(std::sync::atomic::Ordering::Relaxed);
-                    format!("{:.1} s", played as f64 / f64::from(live_audio::RATE))
+                    let heard = played.saturating_sub(run.unheard());
+                    format!("{:.1} s", heard as f64 / f64::from(live_audio::RATE))
                 }),
             }
         });
@@ -548,14 +561,14 @@ impl Studio {
         let run = self.document_run.as_ref()?;
         let playback = self.playback.as_ref()?;
         let at = if playback.live {
-            // Nothing to mark until the first sound.
-            match run.played.load(std::sync::atomic::Ordering::Relaxed) {
-                0 => return None,
-                played => played,
-            }
+            run.played.load(std::sync::atomic::Ordering::Relaxed)
         } else {
             (playback.sink.get_pos().as_secs_f64() * f64::from(live_audio::RATE)) as u64
         };
+        let at = at.saturating_sub(run.unheard());
+        if playback.live && at == 0 {
+            return None;
+        }
         let times = run.times.lock().ok()?;
         let index = times.iter().rposition(|&(start, _)| start <= at)?;
         let (start, end) = times[index];
@@ -611,11 +624,44 @@ impl Studio {
             preparing: false,
             times: Arc::default(),
             played: Arc::default(),
+            delay: Duration::ZERO,
+            drained: None,
             stop: Arc::default(),
             shown: Default::default(),
             cancelled: false,
         });
+        if let Some(run) = &self.document_run {
+            self.watch_output_delay(run.token.clone(), cx);
+        }
         self.next_reading_section(cx);
+    }
+
+    /// Keep the run's output delay current while it is reading.
+    fn watch_output_delay(&self, token: Arc<()>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut wait = Duration::from_millis(300);
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = Duration::from_secs(1);
+                let delay = cx
+                    .background_executor()
+                    .spawn(async { live_audio::output_delay() })
+                    .await;
+                let reading = this.update(cx, |state, _| {
+                    let run = state.document_run.as_mut();
+                    let Some(run) = run.filter(|run| Arc::ptr_eq(&run.token, &token)) else {
+                        return false;
+                    };
+                    // Keep the last value between two sections' streams.
+                    run.delay = delay.unwrap_or(run.delay);
+                    true
+                });
+                if !reading.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(super) fn stop_document(&mut self, cx: &mut Context<Self>) {
@@ -651,6 +697,7 @@ impl Studio {
         };
         run.times = Arc::default();
         run.played = Arc::default();
+        run.drained = None;
         run.shown.set(None);
         let times = run.times.clone();
         let stop = run.stop.clone();
@@ -793,6 +840,14 @@ impl Studio {
                         if !playback.sink.empty() {
                             cx.notify();
                             return true;
+                        }
+                        // Closing the stream now would cut off the unheard end.
+                        if let Some(run) = &mut state.document_run {
+                            run.drained.get_or_insert_with(std::time::Instant::now);
+                            if run.unheard() > 0 {
+                                cx.notify();
+                                return true;
+                            }
                         }
                         state.next_reading_section(cx);
                     } else {
